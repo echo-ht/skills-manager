@@ -122,6 +122,57 @@ function repoTreeRows(repoDirValue: string, revision: string, recursive = true) 
     });
 }
 
+function commitFileToBare(
+  repoDirValue: string,
+  branch: string,
+  path: string,
+  content: string,
+  message: string
+) {
+  const blob = runGitInput(
+    ["--git-dir", repoDirValue, "hash-object", "-w", "--stdin"],
+    content
+  );
+  const indexFile = pathJoin(tempRoot, `index-${Date.now()}-${Math.random()}`);
+  const parent = runGit([
+    "--git-dir",
+    repoDirValue,
+    "rev-parse",
+    `refs/heads/${branch}`,
+  ]).trim();
+  runGitInput(["--git-dir", repoDirValue, "read-tree", parent], "", {
+    GIT_INDEX_FILE: indexFile,
+  });
+  runGitInput(
+    ["--git-dir", repoDirValue, "update-index", "--index-info"],
+    `100644 ${blob}\t${path}\n`,
+    { GIT_INDEX_FILE: indexFile }
+  );
+  const tree = runGitInput(["--git-dir", repoDirValue, "write-tree"], "", {
+    GIT_INDEX_FILE: indexFile,
+  });
+  const commit = runGitInput(
+    ["--git-dir", repoDirValue, "commit-tree", tree, "-p", parent],
+    message,
+    {
+      GIT_AUTHOR_NAME: "Other Device",
+      GIT_AUTHOR_EMAIL: "other@example.com",
+      GIT_COMMITTER_NAME: "Other Device",
+      GIT_COMMITTER_EMAIL: "other@example.com",
+      GIT_AUTHOR_DATE: new Date().toISOString(),
+      GIT_COMMITTER_DATE: new Date().toISOString(),
+    }
+  );
+  runGit([
+    "--git-dir",
+    repoDirValue,
+    "update-ref",
+    `refs/heads/${branch}`,
+    commit,
+    parent,
+  ]);
+}
+
 async function writeSkillSeed(root: string, id: string, name: string) {
   const skillName = name.split("/").filter(Boolean).pop() || name;
   await mkdir(pathJoin(root, name), { recursive: true });
@@ -527,6 +578,47 @@ describe("Android Git repository integration", () => {
     expect(
       runGit(["--git-dir", remoteDir, "show", "main:offline-change/SKILL.md"])
     ).toContain("The local commit must survive.");
+  });
+
+  it("merges remote-only files changed since the local cache was loaded", async () => {
+    httpRequest.mockImplementation(async (options) => {
+      if (
+        (options.method === "POST" || options.method === "PATCH") &&
+        options.url.startsWith("https://api.github.com/repos/test/skills/")
+      ) {
+        throw new Error("Network request failed");
+      }
+      return liveHttpRequest(options);
+    });
+    const queued = await repository.saveSkill({
+      name: "refresh-recovery",
+      description: "committed while cache refresh later fails",
+      tags: [],
+      content: "# Refresh recovery",
+    });
+    expect(queued.pushed).toBe(false);
+
+    commitFileToBare(
+      remoteDir,
+      "main",
+      "remote-only.txt",
+      "must not be deleted\n",
+      "remote-only change"
+    );
+
+    httpRequest.mockImplementation(liveHttpRequest);
+    const committed = await repository.sync();
+    expect(committed.pushed).toBe(true);
+    expect(committed.notice).toBeNull();
+
+    const recovered = await repository.sync();
+    expect(recovered.pushed).toBe(true);
+    expect(
+      runGit(["--git-dir", remoteDir, "show", "main:remote-only.txt"])
+    ).toContain("must not be deleted");
+    expect(
+      runGit(["--git-dir", remoteDir, "show", "main:refresh-recovery/SKILL.md"])
+    ).toContain("Refresh recovery");
   });
 
   it("force sync discards every pending local change and restores the remote worktree", async () => {

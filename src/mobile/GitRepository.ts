@@ -1137,39 +1137,43 @@ export class AndroidGitRepository {
         }
       );
 
-      const nextEntries = new Map(currentMap);
-      for (const { entry } of blobs) {
-        nextEntries.set(entry.path, {
-          path: entry.path,
-          type: "blob",
-          sha: entry.sha,
-          mode: entry.mode,
-        });
-      }
-      for (const path of deletions) nextEntries.delete(path);
-      const nextState: RemoteRepositoryState = {
-        ...current,
-        head: commit.sha,
-        treeSha: tree.sha,
-        entries: [...nextEntries.values()],
-        commits: [
-          {
-            oid: commit.sha,
-            shortOid: commit.sha.slice(0, 7),
-            message,
-            author: APP_AUTHOR.name,
-            timestamp: Date.now(),
-          },
-          ...current.commits,
-        ].slice(0, 6),
-        fetchedAt: Date.now(),
-      };
-      await this.saveRemoteState(nextState);
-      this.markSynced();
-
       try {
-        const refreshed = await this.fetchRemoteState();
-        await this.hydrateRemoteState(refreshed);
+        await this.applyRemoteMerge(
+          baseState,
+          current,
+          new Set([
+            ...localChanges.uploads.map((entry) => entry.path),
+            ...localChanges.deletions,
+          ])
+        );
+        const nextEntries = new Map(currentMap);
+        for (const { entry } of blobs) {
+          nextEntries.set(entry.path, {
+            path: entry.path,
+            type: "blob",
+            sha: entry.sha,
+            mode: entry.mode,
+          });
+        }
+        for (const path of deletions) nextEntries.delete(path);
+        await this.saveRemoteState({
+          ...current,
+          head: commit.sha,
+          treeSha: tree.sha,
+          entries: [...nextEntries.values()],
+          commits: [
+            {
+              oid: commit.sha,
+              shortOid: commit.sha.slice(0, 7),
+              message,
+              author: APP_AUTHOR.name,
+              timestamp: Date.now(),
+            },
+            ...current.commits,
+          ].slice(0, 6),
+          fetchedAt: Date.now(),
+        });
+        this.markSynced();
         return { snapshot: await this.snapshot(), pushed: true, notice: null };
       } catch {
         return {
@@ -1201,6 +1205,55 @@ export class AndroidGitRepository {
         };
       }
       throw friendly;
+    }
+  }
+
+  private async applyRemoteMerge(
+    base: RemoteRepositoryState,
+    current: RemoteRepositoryState,
+    locallyChanged: Set<string>
+  ): Promise<void> {
+    const baseMap = new Map(
+      base.entries
+        .filter((entry) => entry.type === "blob")
+        .map((entry) => [entry.path, entry])
+    );
+    const currentMap = new Map(
+      current.entries
+        .filter((entry) => entry.type === "blob")
+        .map((entry) => [entry.path, entry])
+    );
+    const paths = new Set([...baseMap.keys(), ...currentMap.keys()]);
+    const incoming: RemoteTreeEntry[] = [];
+    for (const path of paths) {
+      if (locallyChanged.has(path)) continue;
+      const before = baseMap.get(path);
+      const after = currentMap.get(path);
+      if (before?.sha === after?.sha && before?.mode === after?.mode) continue;
+      if (after) incoming.push(after);
+      else await removeTree(join(this.dir, safeRepoRelativePath(path)));
+    }
+
+    for (let index = 0; index < incoming.length; index += 4) {
+      this.ensureNetworkOperationActive();
+      const batch = incoming.slice(index, index + 4);
+      const downloaded = await Promise.all(
+        batch.map(async (entry) => ({
+          entry,
+          bytes: await this.readGithubBlob(entry.sha),
+        }))
+      );
+      for (const { entry, bytes } of downloaded) {
+        const output = join(this.dir, safeRepoRelativePath(entry.path));
+        await removeTree(output);
+        await mkdirp(dirname(output));
+        if (entry.mode === "120000") {
+          await pfs.symlink(new TextDecoder().decode(bytes), output);
+        } else {
+          await pfs.writeFile(output, bytes);
+          if (entry.mode === "100755") await pfs.chmod(output, 0o755);
+        }
+      }
     }
   }
 
