@@ -342,6 +342,106 @@ function base64ToBytes(value: string): Uint8Array {
   return bytes;
 }
 
+interface TarEntry {
+  path: string;
+  mode: string;
+  bytes?: Uint8Array;
+  linkTarget?: string;
+}
+
+function tarString(bytes: Uint8Array, offset: number, length: number): string {
+  const field = bytes.subarray(offset, offset + length);
+  const end = field.indexOf(0);
+  return new TextDecoder().decode(end < 0 ? field : field.subarray(0, end)).trim();
+}
+
+function parseTarNumber(bytes: Uint8Array, offset: number, length: number): number {
+  const value = tarString(bytes, offset, length).replace(/\0/g, "").trim();
+  return value ? Number.parseInt(value, 8) || 0 : 0;
+}
+
+function parsePaxHeaders(bytes: Uint8Array): Record<string, string> {
+  const text = new TextDecoder().decode(bytes);
+  const headers: Record<string, string> = {};
+  let offset = 0;
+  while (offset < text.length) {
+    const space = text.indexOf(" ", offset);
+    if (space < 0) break;
+    const length = Number.parseInt(text.slice(offset, space), 10);
+    if (!Number.isFinite(length) || length <= 0) break;
+    const record = text.slice(space + 1, offset + length).replace(/\n$/, "");
+    const equals = record.indexOf("=");
+    if (equals > 0) headers[record.slice(0, equals)] = record.slice(equals + 1);
+    offset += length;
+  }
+  return headers;
+}
+
+function parseTarArchive(bytes: Uint8Array): TarEntry[] {
+  const entries: TarEntry[] = [];
+  let offset = 0;
+  let nextPath: string | null = null;
+  let nextLink: string | null = null;
+  while (offset + 512 <= bytes.length) {
+    const header = bytes.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const size = parseTarNumber(header, 124, 12);
+    const type = String.fromCharCode(header[156] || 0x30);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > bytes.length) break;
+    const payload = bytes.subarray(dataStart, dataEnd);
+    if (type === "x") {
+      const pax = parsePaxHeaders(payload);
+      if (pax.path) nextPath = pax.path;
+      if (pax.linkpath) nextLink = pax.linkpath;
+    } else if (type === "L") {
+      nextPath = new TextDecoder().decode(payload).replace(/\0.*$/, "").trim();
+    } else if (type === "K") {
+      nextLink = new TextDecoder().decode(payload).replace(/\0.*$/, "").trim();
+    } else {
+      const name = tarString(header, 0, 100);
+      const prefix = tarString(header, 345, 155);
+      const rawPath = nextPath || (prefix ? `${prefix}/${name}` : name);
+      const linkTarget = nextLink || tarString(header, 157, 100);
+      nextPath = null;
+      nextLink = null;
+      const slash = rawPath.indexOf("/");
+      const path = slash >= 0 ? rawPath.slice(slash + 1) : "";
+      if (path) {
+        const modeBits = parseTarNumber(header, 100, 8);
+        if (type === "2") {
+          entries.push({
+            path,
+            mode: "120000",
+            linkTarget,
+          });
+        } else if (type === "0" || type === "\0" || type === "7") {
+          entries.push({
+            path,
+            mode: modeBits & 0o111 ? "100755" : "100644",
+            bytes: payload,
+          });
+        }
+      }
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512;
+  }
+  return entries;
+}
+
+async function extractTarGzip(bytes: Uint8Array): Promise<TarEntry[]> {
+  const Decompression = globalThis.DecompressionStream;
+  if (!Decompression) {
+    throw new MobileGitError("当前 Android WebView 不支持归档解压", "UNKNOWN");
+  }
+  const stream = new Blob([bytes as unknown as BlobPart])
+    .stream()
+    .pipeThrough(new Decompression("gzip"));
+  const uncompressed = new Uint8Array(await new Response(stream).arrayBuffer());
+  return parseTarArchive(uncompressed);
+}
+
 async function collectBody(body?: AsyncIterableIterator<Uint8Array>): Promise<Uint8Array> {
   if (!body) return new Uint8Array();
   // ponytail: the Capacitor bridge buffers each HTTP request. Move to a
@@ -688,28 +788,70 @@ export class AndroidGitRepository {
     await mkdirp(stage);
     const blobs = state.entries.filter((entry) => entry.type === "blob");
     try {
-      for (let index = 0; index < blobs.length; index += 4) {
-        this.ensureNetworkOperationActive();
-        const batch = blobs.slice(index, index + 4);
-        const downloaded = await Promise.all(
-          batch.map(async (entry) => ({
-            entry,
-            bytes: await this.readGithubBlob(entry.sha),
-          }))
+      try {
+        onProgress?.("正在下载仓库归档…");
+        const archive = await this.githubBinary(
+          `${this.repositoryApiBase()}/tarball/${encodeURIComponent(state.head)}`
         );
-        for (const { entry, bytes } of downloaded) {
+        this.ensureNetworkOperationActive();
+        onProgress?.("正在解压仓库归档…");
+        const archiveEntries = await extractTarGzip(archive);
+        const expected = new Map(blobs.map((entry) => [entry.path, entry]));
+        const found = new Set<string>();
+        for (const entry of archiveEntries) {
+          const expectedEntry = expected.get(entry.path);
+          if (!expectedEntry) continue;
           const output = join(stage, safeRepoRelativePath(entry.path));
           await mkdirp(dirname(output));
-          if (entry.mode === "120000") {
-            await pfs.symlink(new TextDecoder().decode(bytes), output);
+          if (expectedEntry.mode === "120000") {
+            if (!entry.linkTarget) continue;
+            await pfs.symlink(entry.linkTarget, output);
           } else {
-            await pfs.writeFile(output, bytes);
-            await pfs.chmod(output, entry.mode === "100755" ? 0o755 : 0o644);
+            if (!entry.bytes) continue;
+            await pfs.writeFile(output, entry.bytes);
+            await pfs.chmod(
+              output,
+              expectedEntry.mode === "100755" ? 0o755 : 0o644
+            );
           }
+          found.add(entry.path);
         }
-        onProgress?.(
-          `正在同步仓库文件 ${Math.min(blobs.length, index + batch.length)}/${blobs.length}`
-        );
+        if (found.size !== expected.size) {
+          throw new MobileGitError(
+            `仓库归档缺少 ${expected.size - found.size} 个文件`,
+            "UNKNOWN"
+          );
+        }
+      } catch (error) {
+        const friendly = friendlyGitError(error);
+        if (friendly.code === "AUTH" || friendly.code === "CANCELLED") throw friendly;
+        await removeTree(stage);
+        await mkdirp(stage);
+        for (let index = 0; index < blobs.length; index += 2) {
+          this.ensureNetworkOperationActive();
+          const batch = blobs.slice(index, index + 2);
+          const downloaded = await this.withNetworkRetry(() =>
+            Promise.all(
+              batch.map(async (entry) => ({
+                entry,
+                bytes: await this.readGithubBlob(entry.sha),
+              }))
+            )
+          );
+          for (const { entry, bytes } of downloaded) {
+            const output = join(stage, safeRepoRelativePath(entry.path));
+            await mkdirp(dirname(output));
+            if (entry.mode === "120000") {
+              await pfs.symlink(new TextDecoder().decode(bytes), output);
+            } else {
+              await pfs.writeFile(output, bytes);
+              await pfs.chmod(output, entry.mode === "100755" ? 0o755 : 0o644);
+            }
+          }
+          onProgress?.(
+            `归档不可用，正在同步文件 ${Math.min(blobs.length, index + batch.length)}/${blobs.length}`
+          );
+        }
       }
       await removeTree(this.dir);
       await pfs.rename(stage, this.dir);
@@ -718,6 +860,26 @@ export class AndroidGitRepository {
       await removeTree(stage).catch(() => undefined);
       throw error;
     }
+  }
+
+  private async withNetworkRetry<T>(
+    operation: () => Promise<T>,
+    attempts = 5
+  ): Promise<T> {
+    let lastError: MobileGitError | null = null;
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      this.ensureNetworkOperationActive();
+      try {
+        return await operation();
+      } catch (error) {
+        const friendly = friendlyGitError(error);
+        lastError = friendly;
+        if (friendly.code !== "NETWORK" || attempt + 1 >= attempts) throw friendly;
+        const delay = Math.min(8_000, 750 * 2 ** attempt) + Math.floor(Math.random() * 400);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw lastError ?? new MobileGitError("GitHub 请求失败", "NETWORK");
   }
 
   private async readGithubBlob(sha: string): Promise<Uint8Array> {
@@ -1335,30 +1497,70 @@ export class AndroidGitRepository {
       } catch {
         // Keep the HTTP status when GitHub did not return JSON.
       }
-      const remainingHeader = Object.entries(response.headers).find(
-        ([name]) => name.toLowerCase() === "x-ratelimit-remaining"
-      )?.[1];
-      const rateLimited =
-        response.statusCode === 429 ||
-        (response.statusCode === 403 &&
-          (String(remainingHeader) === "0" || /rate limit/i.test(message)));
-      const code =
-        rateLimited
-          ? "NETWORK"
-          : response.statusCode === 401 || response.statusCode === 403
-          ? "AUTH"
-          : response.statusCode === 404
-            ? "INVALID_REPO"
-            : response.statusCode === 409 || response.statusCode === 422
-              ? "CONFLICT"
-            : "NETWORK";
-      throw new MobileGitError(message, code);
+      throw this.githubHttpError(response.statusCode, message, response.headers);
     }
     try {
       return JSON.parse(text) as T;
     } catch {
       throw new MobileGitError("GitHub 返回了无法解析的数据", "NETWORK");
     }
+  }
+
+  private githubHttpError(
+    statusCode: number,
+    message: string,
+    headers: Record<string, string>
+  ): MobileGitError {
+    const remainingHeader = Object.entries(headers).find(
+      ([name]) => name.toLowerCase() === "x-ratelimit-remaining"
+    )?.[1];
+    const rateLimited =
+      statusCode === 429 ||
+      (statusCode === 403 &&
+        (String(remainingHeader) === "0" || /rate limit/i.test(message)));
+    const code =
+      rateLimited
+        ? "NETWORK"
+        : statusCode === 401 || statusCode === 403
+          ? "AUTH"
+          : statusCode === 404
+            ? "INVALID_REPO"
+            : statusCode === 409 || statusCode === 422
+              ? "CONFLICT"
+              : "NETWORK";
+    return new MobileGitError(message, code);
+  }
+
+  private async githubBinary(
+    path: string,
+    timeoutMs = 180_000
+  ): Promise<Uint8Array> {
+    this.ensureNetworkOperationActive();
+    const response = await nativeGitHttp.request({
+      url: `https://api.github.com${path}`,
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${this.token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": navigator.userAgent,
+      },
+      fetchOptions: { timeoutMs },
+    });
+    const bytes = await collectBody(response.body);
+    this.ensureNetworkOperationActive();
+    if (response.statusCode >= 400) {
+      const text = new TextDecoder().decode(bytes);
+      let message = `GitHub API ${response.statusCode}`;
+      try {
+        const error = JSON.parse(text) as { message?: string };
+        if (error.message) message = error.message;
+      } catch {
+        // Keep the HTTP status when GitHub did not return JSON.
+      }
+      throw this.githubHttpError(response.statusCode, message, response.headers);
+    }
+    return bytes;
   }
 
   private async githubTree(

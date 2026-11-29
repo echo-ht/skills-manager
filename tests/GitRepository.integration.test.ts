@@ -107,6 +107,19 @@ function apiError(status: number, message: string): HttpResponse {
   return apiJson({ message }, status);
 }
 
+function apiBytes(bytes: Buffer): HttpResponse {
+  const data = bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength
+  ) as ArrayBuffer;
+  return {
+    data,
+    status: 200,
+    headers: { "content-type": "application/x-gzip" },
+    url: "https://api.github.com/mock",
+  };
+}
+
 function repoTreeRows(repoDirValue: string, revision: string, recursive = true) {
   const args = ["--git-dir", repoDirValue, "ls-tree"];
   if (recursive) args.push("-r");
@@ -363,6 +376,25 @@ beforeAll(async () => {
       }
     }
 
+    const archiveMatch = path.match(/^\/tarball\/(.+)$/);
+    if (archiveMatch && method === "GET") {
+      try {
+        const revision = decodeURIComponent(archiveMatch[1]);
+        return apiBytes(
+          runGitBuffer([
+            "--git-dir",
+            gitDir,
+            "archive",
+            "--format=tar.gz",
+            "--prefix=mock/",
+            revision,
+          ])
+        );
+      } catch {
+        return apiError(404, "Archive not found");
+      }
+    }
+
     if (path === "/commits" && method === "GET") {
       const branch = new URLSearchParams(query).get("sha") || "main";
       const rows = runGit([
@@ -546,6 +578,26 @@ describe("Android Git repository integration", () => {
     expect(
       runGit(["--git-dir", remoteDir, "show", "main:gamma/SKILL.md"])
     ).toContain("created on Android");
+  });
+
+  it("falls back to retrying Blob sync when the repository archive is unavailable", async () => {
+    let failedBlob = false;
+    httpRequest.mockImplementation(async (options) => {
+      if (options.url.includes("/tarball/")) return apiError(404, "Archive unavailable");
+      if (
+        options.method === "GET" &&
+        options.url.includes("/git/blobs/") &&
+        !failedBlob
+      ) {
+        failedBlob = true;
+        throw new Error("Network request failed");
+      }
+      return liveHttpRequest(options);
+    });
+    const forced = await repository.forceSyncRemote();
+    expect(failedBlob).toBe(true);
+    expect(forced.snapshot.skills.some((skill) => skill.name === "gamma")).toBe(true);
+    httpRequest.mockImplementation(liveHttpRequest);
   });
 
   it("keeps a local change when the API write fails, then recovers on sync", async () => {
