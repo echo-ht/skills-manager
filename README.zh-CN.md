@@ -110,6 +110,8 @@ Android 版用于在手机上管理同一份 Git 技能仓库，不包含桌面�
 
 Skills 页可以直接从其他 GitHub 仓库预览并安装 Skill，保留原仓库、分支和子目录来源；之后可检查上游更新并一键更新全部或单个 Skill。
 
+设置页提供“强制同步远程仓库”：冲突无法自动处理时，可放弃当前设备上的全部本地改动，使本地仓库重新与远端完全一致。
+
 Android APK 由 GitHub Actions 构建，无需在本地配置 Android SDK：
 
 1. 打开仓库的 **Actions → Build Android APK**。

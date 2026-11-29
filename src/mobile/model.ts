@@ -167,6 +167,7 @@ export interface MobileRepository {
   establishAllRemoteBaselines(
     onProgress?: (message: string) => void
   ): Promise<MutationResult>;
+  forceSyncRemote(): Promise<MutationResult>;
   cancelNetworkOperations(): Promise<void>;
 }
 

@@ -430,6 +430,35 @@ describe("Android Git repository integration", () => {
     ).toContain("The local commit must survive.");
   });
 
+  it("force sync discards every local commit and restores the remote worktree", async () => {
+    httpRequest.mockImplementation(async (options) => {
+      if (options.method === "POST" && options.url.includes("git-receive-pack")) {
+        throw new Error("Network request failed");
+      }
+      return liveHttpRequest(options);
+    });
+    const localOnly = await repository.saveSkill({
+      name: "force-sync-discard",
+      description: "must be discarded",
+      tags: [],
+      content: "# Local only",
+    });
+    expect(localOnly.pushed).toBe(false);
+    expect(
+      localOnly.snapshot.skills.some((skill) => skill.name === "force-sync-discard")
+    ).toBe(true);
+
+    httpRequest.mockImplementation(liveHttpRequest);
+    const forced = await repository.forceSyncRemote();
+    expect(
+      forced.snapshot.skills.some((skill) => skill.name === "force-sync-discard")
+    ).toBe(false);
+    expect(forced.snapshot.sync.localHead).toBe(forced.snapshot.sync.remoteHead);
+    expect(() =>
+      runGit(["--git-dir", remoteDir, "show", "main:force-sync-discard/SKILL.md"])
+    ).toThrow();
+  });
+
   it("installs a skill from another GitHub repository and follows upstream updates", async () => {
     const preview = await repository.previewRemoteSkills(
       "https://github.com/test/community.git"

@@ -231,4 +231,25 @@ describe("Android preview navigation", () => {
     );
     expect(created).toHaveLength(1);
   });
+
+  it("forces a destructive remote sync only after confirmation", async () => {
+    await renderApp();
+    const settingsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
+      (button) => button.textContent?.includes("设置")
+    )!;
+    await act(async () => settingsTab.click());
+    const force = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent?.includes("强制同步远程仓库")
+    )!;
+    await act(async () => force.click());
+    expect(container.textContent).toContain("永久丢弃");
+    const confirm = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
+      (button) => button.textContent?.includes("放弃本地并同步")
+    )!;
+    await act(async () => {
+      confirm.click();
+      await Promise.resolve();
+    });
+    expect(container.querySelector('dialog[open]')).toBeNull();
+  });
 });

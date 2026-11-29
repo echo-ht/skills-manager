@@ -114,6 +114,8 @@ The Android app manages the same Git-backed skills repository from a phone. It i
 
 The Skills screen can preview and install skills from other GitHub repositories while preserving their source URL, branch, and subdirectory. Git-sourced skills can be checked for upstream updates and updated individually or in bulk.
 
+Settings includes **Force sync remote**, which discards all local commits and uncommitted work on that device and resets the clone to the remote branch without modifying the remote repository.
+
 APKs are built by GitHub Actions, so no local Android SDK setup is required:
 
 1. Open **Actions → Build Android APK**.

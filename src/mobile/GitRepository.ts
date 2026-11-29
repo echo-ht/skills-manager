@@ -65,6 +65,17 @@ interface GithubContentEntry {
   size?: number;
 }
 
+interface GithubTreeEntry {
+  path: string;
+  type: "blob" | "tree" | "commit";
+  sha: string;
+}
+
+interface GithubTreeResponse {
+  tree: GithubTreeEntry[];
+  truncated?: boolean;
+}
+
 const fs = new LightningFS(FS_NAME);
 const pfs: LightningPromiseFs = fs.promises;
 
@@ -178,57 +189,6 @@ async function walkFiles(root: string, maxDepth = 7): Promise<string[]> {
   }
   await visit(root, 0);
   return output;
-}
-
-async function hasSkillDocument(path: string): Promise<boolean> {
-  for (const name of ["SKILL.md", "skill.md"]) {
-    if (await exists(join(path, name))) return true;
-  }
-  return false;
-}
-
-async function findSkillDirectories(root: string): Promise<string[]> {
-  if (!(await exists(root))) return [];
-  if (await hasSkillDocument(root)) return [root];
-
-  const found: string[] = [];
-  async function visit(path: string, depth: number) {
-    if (depth > 8) return;
-    for (const entry of (await pfs.readdir(path)).sort()) {
-      if (
-        entry === ".git" ||
-        entry === META ||
-        entry === "node_modules" ||
-        entry === ".venv" ||
-        entry === "dist"
-      ) {
-        continue;
-      }
-      const child = join(path, entry);
-      if (!(await pfs.stat(child)).isDirectory()) continue;
-      if (await hasSkillDocument(child)) {
-        found.push(child);
-      } else {
-        await visit(child, depth + 1);
-      }
-    }
-  }
-  await visit(root, 0);
-  return found;
-}
-
-async function copyTree(source: string, destination: string): Promise<void> {
-  const stat = await pfs.stat(source);
-  if (!stat.isDirectory()) {
-    await mkdirp(dirname(destination));
-    await pfs.writeFile(destination, await pfs.readFile(source));
-    return;
-  }
-  await mkdirp(destination);
-  for (const entry of await pfs.readdir(source)) {
-    if (entry === ".git" || entry === META) continue;
-    await copyTree(join(source, entry), join(destination, entry));
-  }
 }
 
 async function gitBlobSha(bytes: Uint8Array): Promise<string> {
@@ -392,6 +352,15 @@ export class AndroidGitRepository {
   readonly dir: string;
   readonly repoKey: string;
   private readonly token: string;
+  private readonly remotePreviewSessions = new Map<
+    string,
+    {
+      source: ParsedInstallSource;
+      branch: string;
+      revision: string;
+      tree: GithubTreeEntry[];
+    }
+  >();
 
   constructor(connection: RepoConnection, token: string) {
     this.connection = connection;
@@ -985,6 +954,36 @@ export class AndroidGitRepository {
     return { snapshot: await this.snapshot(), pushed: true, notice: null };
   }
 
+  async forceSyncRemote(): Promise<MutationResult> {
+    const remoteHead = await this.fetchRemote();
+    if (!remoteHead) {
+      throw new MobileGitError("远端分支没有可同步的提交", "INVALID_REPO");
+    }
+    await git.writeRef({
+      fs,
+      dir: this.dir,
+      ref: `refs/heads/${this.connection.branch}`,
+      value: remoteHead,
+      force: true,
+    });
+    for (const entry of await pfs.readdir(this.dir)) {
+      if (entry !== ".git") await removeTree(join(this.dir, entry));
+    }
+    await git.checkout({
+      fs,
+      dir: this.dir,
+      ref: this.connection.branch,
+      force: true,
+    });
+    localStorage.removeItem(this.updateStateKey());
+    this.markSynced();
+    return {
+      snapshot: await this.snapshot(),
+      pushed: true,
+      notice: "已放弃全部本地改动，并强制与远端仓库保持一致。",
+    };
+  }
+
   async mutate(
     action: () => Promise<void>,
     message: string,
@@ -996,38 +995,6 @@ export class AndroidGitRepository {
     const changed = await this.commitWorktree(message);
     if (!changed) return { snapshot: await this.snapshot(), pushed: true, notice: null };
     return this.pushLocalCommit(onProgress);
-  }
-
-  private async cloneUpstream(source: ParsedInstallSource): Promise<{
-    tempDir: string;
-    branch: string;
-    revision: string;
-  }> {
-    await mkdirp(CACHE_ROOT);
-    const tempDir = join(CACHE_ROOT, `${REMOTE_PREVIEW_PREFIX}${newId()}`);
-    try {
-      const info = await git.getRemoteInfo({
-        http: nativeGitHttp,
-        url: source.remoteUrl,
-        onAuth: () => this.auth(),
-      });
-      const branch = source.branch || info.HEAD?.replace("refs/heads/", "") || "main";
-      await git.clone({
-        fs,
-        http: nativeGitHttp,
-        dir: tempDir,
-        url: source.remoteUrl,
-        ref: branch,
-        singleBranch: true,
-        depth: 1,
-        onAuth: () => this.auth(),
-      });
-      const revision = await git.resolveRef({ fs, dir: tempDir, ref: "HEAD" });
-      return { tempDir, branch, revision };
-    } catch (error) {
-      await removeTree(tempDir).catch(() => undefined);
-      throw friendlyGitError(error);
-    }
   }
 
   private async remoteBranchHead(source: ParsedInstallSource): Promise<{
@@ -1109,6 +1076,19 @@ export class AndroidGitRepository {
     return Array.isArray(response) ? response : [response];
   }
 
+  private async githubTree(
+    source: ParsedInstallSource,
+    revision: string
+  ): Promise<GithubTreeEntry[]> {
+    const response = await this.githubApi<GithubTreeResponse>(
+      `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/git/trees/${revision}?recursive=1`
+    );
+    if (response.truncated) {
+      throw new MobileGitError("上游仓库过大，GitHub 无法完整列出目录", "INVALID_REPO");
+    }
+    return response.tree;
+  }
+
   private async collectGithubFiles(
     source: ParsedInstallSource,
     revision: string,
@@ -1133,10 +1113,21 @@ export class AndroidGitRepository {
     source: ParsedInstallSource,
     revision: string,
     repositoryPath: string | null,
-    destination: string
+    destination: string,
+    knownTree?: GithubTreeEntry[]
   ): Promise<void> {
     const rootPath = repositoryPath ? safeRepoRelativePath(repositoryPath) : "";
-    const files = await this.collectGithubFiles(source, revision, repositoryPath);
+    const files = knownTree
+      ? knownTree
+          .filter(
+            (entry) =>
+              entry.type === "blob" &&
+              (rootPath
+                ? entry.path.startsWith(`${rootPath}/`)
+                : entry.path.split("/").length === 1)
+          )
+          .map((entry) => ({ path: entry.path, sha: entry.sha }))
+      : await this.collectGithubFiles(source, revision, repositoryPath);
 
     if (!files.some((entry) => /(?:^|\/)skill\.md$/i.test(entry.path))) {
       throw new MobileGitError("上游已不存在这个 Skill 目录", "INVALID_REPO");
@@ -1169,52 +1160,87 @@ export class AndroidGitRepository {
 
   async previewRemoteSkills(repoUrl: string): Promise<RemoteInstallSession> {
     const source = parseInstallSource(repoUrl);
-    const cloned = await this.cloneUpstream(source);
-    try {
-      const scanRoot = source.subpath
-        ? join(cloned.tempDir, safeRepoRelativePath(source.subpath))
-        : cloned.tempDir;
-      if (!(await exists(scanRoot))) {
-        throw new MobileGitError(`仓库中不存在目录 ${source.subpath}`, "INVALID_REPO");
+    const head = await this.remoteBranchHead(source);
+    const tree = await this.githubTree(source, head.revision);
+    const rootPrefix = source.subpath
+      ? `${safeRepoRelativePath(source.subpath)}/`
+      : "";
+    const documents = tree
+      .filter(
+        (entry) =>
+          entry.type === "blob" &&
+          /(?:^|\/)skill\.md$/i.test(entry.path) &&
+          (!rootPrefix || entry.path.startsWith(rootPrefix))
+      )
+      .sort((a, b) => a.path.split("/").length - b.path.split("/").length);
+    const directories: string[] = [];
+    for (const document of documents) {
+      const slash = document.path.lastIndexOf("/");
+      const dir = slash < 0 ? "" : document.path.slice(0, slash);
+      if (
+        directories.some(
+          (parent) => parent === "" || dir === parent || dir.startsWith(`${parent}/`)
+        )
+      ) {
+        continue;
       }
-      const dirs = await findSkillDirectories(scanRoot);
-      if (dirs.length === 0) {
-        throw new MobileGitError("这个仓库中没有找到含 SKILL.md 的 Skill", "INVALID_REPO");
-      }
-      const skills = await Promise.all(
-        dirs.map(async (dir) => {
-          const relPath =
-            dir === cloned.tempDir ? "." : dir.slice(cloned.tempDir.length).replace(/^\/+/, "");
-          const markdownPath = (await exists(join(dir, "SKILL.md")))
-            ? join(dir, "SKILL.md")
-            : join(dir, "skill.md");
-          const parsed = parseSkillMarkdown(await readText(markdownPath));
-          const fallback = relPath === "." ? source.repo : relPath.split("/").pop() || relPath;
-          return {
-            relPath,
-            name: parsed.name || fallback,
-            description: parsed.description,
-          } satisfies RemoteSkillPreview;
-        })
-      );
-      return {
-        originalUrl: source.originalUrl,
-        cloneUrl: source.remoteUrl,
-        owner: source.owner,
-        repo: source.repo,
-        branch: cloned.branch,
-        subpath: source.subpath,
-        revision: cloned.revision,
-        tempDir: cloned.tempDir,
-        skills: skills.sort((a, b) => a.name.localeCompare(b.name, "zh-CN")),
-      };
-    } catch (error) {
-      await removeTree(cloned.tempDir).catch(() => undefined);
-      throw friendlyGitError(error);
+      directories.push(dir);
     }
+    if (directories.length === 0) {
+      throw new MobileGitError("这个仓库中没有找到含 SKILL.md 的 Skill", "INVALID_REPO");
+    }
+    const skills = await Promise.all(
+      directories.map(async (dir) => {
+        const document = documents.find(
+          (entry) =>
+            entry.path === (dir ? `${dir}/SKILL.md` : "SKILL.md") ||
+            entry.path === (dir ? `${dir}/skill.md` : "skill.md")
+        ) ??
+        documents.find((entry) =>
+          dir ? entry.path.startsWith(`${dir}/`) : !entry.path.includes("/")
+        );
+        if (!document) throw new MobileGitError("Skill 缺少 SKILL.md", "INVALID_REPO");
+        const blob = await this.githubApi<{ content: string; encoding: string }>(
+          `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/git/blobs/${document.sha}`
+        );
+        if (blob.encoding !== "base64") {
+          throw new MobileGitError("GitHub 返回了不支持的文本编码", "NETWORK");
+        }
+        const markdown = new TextDecoder().decode(base64ToBytes(blob.content));
+        const parsed = parseSkillMarkdown(markdown);
+        const fallback = dir ? dir.split("/").pop() || dir : source.repo;
+        return {
+          relPath: dir || ".",
+          name: parsed.name || fallback,
+          description: parsed.description,
+        } satisfies RemoteSkillPreview;
+      })
+    );
+    const cacheKey = `github:${newId()}`;
+    this.remotePreviewSessions.set(cacheKey, {
+      source,
+      branch: head.branch,
+      revision: head.revision,
+      tree,
+    });
+    return {
+      originalUrl: source.originalUrl,
+      cloneUrl: source.remoteUrl,
+      owner: source.owner,
+      repo: source.repo,
+      branch: head.branch,
+      subpath: source.subpath,
+      revision: head.revision,
+      tempDir: cacheKey,
+      skills: skills.sort((a, b) => a.name.localeCompare(b.name, "zh-CN")),
+    };
   }
 
   async cancelRemotePreview(tempDir: string): Promise<void> {
+    if (tempDir.startsWith("github:")) {
+      this.remotePreviewSessions.delete(tempDir);
+      return;
+    }
     const expectedPrefix = `${CACHE_ROOT}/${REMOTE_PREVIEW_PREFIX}`;
     if (!tempDir.startsWith(expectedPrefix) || tempDir.includes("..")) return;
     await removeTree(tempDir);
@@ -1224,8 +1250,8 @@ export class AndroidGitRepository {
     session: RemoteInstallSession,
     items: RemoteSkillInstallItem[]
   ): Promise<MutationResult> {
-    const expectedPrefix = `${CACHE_ROOT}/${REMOTE_PREVIEW_PREFIX}`;
-    if (!session.tempDir.startsWith(expectedPrefix) || session.tempDir.includes("..")) {
+    const cached = this.remotePreviewSessions.get(session.tempDir);
+    if (!cached) {
       throw new MobileGitError("上游预览已失效，请重新预览", "INVALID_REPO");
     }
     try {
@@ -1235,12 +1261,8 @@ export class AndroidGitRepository {
         const usedPaths = new Set(currentSkills.map((skill) => skill.pathKey));
         const uniqueItems = [...new Map(items.map((item) => [item.relPath, item])).values()];
         for (const item of uniqueItems) {
-          const remoteDir =
-            item.relPath === "."
-              ? session.tempDir
-              : join(session.tempDir, safeRepoRelativePath(item.relPath));
-          if (!(await hasSkillDocument(remoteDir))) continue;
           const preview = session.skills.find((skill) => skill.relPath === item.relPath);
+          if (!preview) continue;
           const preferredName = item.name.trim() || preview?.name || "skill";
           const base = slugifySkillName(preferredName);
           let destination = base;
@@ -1252,7 +1274,20 @@ export class AndroidGitRepository {
             destination = `${base}-${suffix++}`;
           }
           usedPaths.add(skillPathKey(destination));
-          await copyTree(remoteDir, join(this.dir, destination));
+          const stage = join(CACHE_ROOT, `stage-${newId()}`);
+          try {
+            await this.downloadGithubSkill(
+              cached.source,
+              cached.revision,
+              item.relPath === "." ? null : item.relPath,
+              stage,
+              cached.tree
+            );
+            await pfs.rename(stage, join(this.dir, destination));
+          } catch (error) {
+            await removeTree(stage).catch(() => undefined);
+            throw error;
+          }
           const id = newId();
           const meta: SkillMetaFile = {
             schema_version: MOBILE_SCHEMA_VERSION,
@@ -1290,7 +1325,7 @@ export class AndroidGitRepository {
       }
       return result;
     } finally {
-      await removeTree(session.tempDir).catch(() => undefined);
+      this.remotePreviewSessions.delete(session.tempDir);
     }
   }
 

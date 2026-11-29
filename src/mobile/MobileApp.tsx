@@ -62,6 +62,7 @@ type SheetState =
   | { kind: "delete-preset"; preset: MobilePreset }
   | { kind: "remote-install" }
   | { kind: "update-skills"; skillIds: string[] }
+  | { kind: "force-sync" }
   | { kind: "disconnect" };
 
 interface Notice {
@@ -487,6 +488,28 @@ export function MobileApp() {
     }
   };
 
+  const forceSyncRemote = async () => {
+    if (!repo || !beginOperation()) return;
+    busyRef.current = "force-sync";
+    setBusy("force-sync");
+    setBusyMessage("正在拉取远端并覆盖本地…");
+    cancelOperationRef.current = () => repo.cancelNetworkOperations();
+    try {
+      const result = await repo.forceSyncRemote();
+      setSnapshot(result.snapshot);
+      setSheet(null);
+      showNotice(result.notice || "本地仓库已与远端一致", "success");
+    } catch (error) {
+      showNotice(messageFor(error), "error");
+    } finally {
+      cancelOperationRef.current = null;
+      busyRef.current = null;
+      setBusyMessage("正在提交到本地 Git…");
+      setBusy(null);
+      endOperation();
+    }
+  };
+
   const syncNow = async () => {
     if (!repo || !beginOperation()) return;
     busyRef.current = "sync";
@@ -672,6 +695,7 @@ export function MobileApp() {
             onSync={() => void syncNow()}
             onThemeChange={setTheme}
             onDisconnect={() => setSheet({ kind: "disconnect" })}
+            onForceSync={() => setSheet({ kind: "force-sync" })}
           />
         ) : (
           <HomeScreen
@@ -707,7 +731,7 @@ export function MobileApp() {
         </nav>
       ) : null}
 
-      {busy === "mutation" || busy === "baseline" ? (
+      {busy === "mutation" || busy === "baseline" || busy === "force-sync" ? (
         <div className="mobile-working" role="status" aria-live="polite">
           <Loader2 className="spin" size={17} />
           {busyMessage}
@@ -821,6 +845,23 @@ export function MobileApp() {
         onCancelWhileBusy={() => {
           setBusyMessage("正在取消更新…");
           void cancelOperationRef.current?.();
+        }}
+      />
+      <MobileConfirmDialog
+        open={sheet?.kind === "force-sync"}
+        title="强制同步远程仓库？"
+        message="这会永久丢弃当前设备上的全部本地提交、文件修改和未跟踪内容，然后拉取远端分支覆盖本地。远端仓库不会被修改。"
+        confirmLabel="放弃本地并同步"
+        destructive
+        busy={busy === "force-sync"}
+        onClose={() => setSheet(null)}
+        onCancelWhileBusy={() => {
+          setBusyMessage("正在取消强制同步…");
+          void cancelOperationRef.current?.();
+        }}
+        onConfirm={() => {
+          cancelOperationRef.current = () => repo.cancelNetworkOperations();
+          void forceSyncRemote();
         }}
       />
       <MobileConfirmDialog

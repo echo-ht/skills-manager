@@ -969,6 +969,7 @@ interface SettingsScreenProps {
   onSync: () => void;
   onThemeChange: (theme: MobileTheme) => void;
   onDisconnect: () => void;
+  onForceSync: () => void;
 }
 
 export function SettingsScreen({
@@ -979,6 +980,7 @@ export function SettingsScreen({
   onSync,
   onThemeChange,
   onDisconnect,
+  onForceSync,
 }: SettingsScreenProps) {
   return (
     <div className="mobile-screen">
@@ -1058,6 +1060,18 @@ export function SettingsScreen({
           <div className="mobile-section-heading">
             <h2>本机数据</h2>
           </div>
+          <p className="mobile-muted-copy">
+            强制同步会丢弃当前设备上所有未推送的提交、文件修改和未跟踪内容，并使本地仓库与远端完全一致。
+          </p>
+          <button
+            className="mobile-danger-row"
+            type="button"
+            disabled={busy}
+            onClick={onForceSync}
+          >
+            <CloudOff size={20} />
+            强制同步远程仓库
+          </button>
           <p className="mobile-muted-copy">
             本地 Git 副本保存在应用私有存储中。断开连接不会删除已经推送的远端内容。
           </p>

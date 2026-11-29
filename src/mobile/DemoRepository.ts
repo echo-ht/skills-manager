@@ -417,4 +417,13 @@ export class DemoRepository implements MobileRepository {
       notice: "已建立全部可比较的更新基线。",
     };
   }
+
+  async forceSyncRemote(): Promise<MutationResult> {
+    this.state = initialSnapshot();
+    return {
+      snapshot: this.state,
+      pushed: true,
+      notice: "已放弃本地改动并与远端保持一致。",
+    };
+  }
 }
