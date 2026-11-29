@@ -46,6 +46,7 @@ const CACHE_ROOT = "/skills-manager-cache";
 const REMOTE_PREVIEW_PREFIX = "remote-preview-";
 const APP_AUTHOR = { name: "Skills Manager Android", email: "android@skills-manager.local" };
 const META = ".skills-manager";
+const IGNORED_REMOTE_SEGMENTS = new Set([".hub", ".git", "node_modules", ".skills-manager"]);
 
 interface StoredUpdateState {
   stateVersion: number;
@@ -216,6 +217,10 @@ function safeRepoRelativePath(path: string): string {
     throw new MobileGitError("上游 Skill 路径不安全", "INVALID_REPO");
   }
   return normalized;
+}
+
+function isIgnoredRemotePath(path: string): boolean {
+  return path.split("/").some((part) => IGNORED_REMOTE_SEGMENTS.has(part));
 }
 
 async function readJsonDirectory<T>(path: string): Promise<T[]> {
@@ -1073,6 +1078,9 @@ export class AndroidGitRepository {
     const response = await this.githubApi<GithubContentEntry | GithubContentEntry[]>(
       `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/contents/${path}?ref=${encodeURIComponent(revision)}`
     );
+    if (Array.isArray(response) && response.length >= 1000) {
+      throw new MobileGitError("上游单个目录超过 GitHub API 的 1000 条限制", "INVALID_REPO");
+    }
     return Array.isArray(response) ? response : [response];
   }
 
@@ -1099,6 +1107,7 @@ export class AndroidGitRepository {
     const collect = async (remotePath: string | null) => {
       const entries = await this.githubContents(source, revision, remotePath);
       for (const entry of entries) {
+        if (isIgnoredRemotePath(entry.path)) continue;
         if (entry.type === "dir") await collect(entry.path);
         else if (entry.type === "file" || entry.type === "symlink") {
           files.push({ path: entry.path, sha: entry.sha });
@@ -1122,6 +1131,7 @@ export class AndroidGitRepository {
           .filter(
             (entry) =>
               entry.type === "blob" &&
+              !isIgnoredRemotePath(entry.path) &&
               (rootPath
                 ? entry.path.startsWith(`${rootPath}/`)
                 : true)
@@ -1170,7 +1180,8 @@ export class AndroidGitRepository {
         (entry) =>
           entry.type === "blob" &&
           /(?:^|\/)skill\.md$/i.test(entry.path) &&
-          (!rootPrefix || entry.path.startsWith(rootPrefix))
+          (!rootPrefix || entry.path.startsWith(rootPrefix)) &&
+          !isIgnoredRemotePath(entry.path)
       )
       .sort((a, b) => a.path.split("/").length - b.path.split("/").length);
     const directories: string[] = [];
@@ -1260,65 +1271,77 @@ export class AndroidGitRepository {
         const currentSkills = await this.loadSkills();
         const usedPaths = new Set(currentSkills.map((skill) => skill.pathKey));
         const uniqueItems = [...new Map(items.map((item) => [item.relPath, item])).values()];
-        for (const item of uniqueItems) {
-          const preview = session.skills.find((skill) => skill.relPath === item.relPath);
-          if (!preview) continue;
-          const preferredName = item.name.trim() || preview?.name || "skill";
-          const base = slugifySkillName(preferredName);
-          let destination = base;
-          let suffix = 2;
-          while (
-            usedPaths.has(skillPathKey(destination)) ||
-            (await exists(join(this.dir, destination)))
-          ) {
-            destination = `${base}-${suffix++}`;
+        const installed: Array<{ id: string; path: string }> = [];
+        try {
+          for (const item of uniqueItems) {
+            const preview = session.skills.find((skill) => skill.relPath === item.relPath);
+            if (!preview) continue;
+            const preferredName = item.name.trim() || preview?.name || "skill";
+            const base = slugifySkillName(preferredName);
+            let destination = base;
+            let suffix = 2;
+            while (
+              usedPaths.has(skillPathKey(destination)) ||
+              (await exists(join(this.dir, destination)))
+            ) {
+              destination = `${base}-${suffix++}`;
+            }
+            usedPaths.add(skillPathKey(destination));
+            const stage = join(CACHE_ROOT, `stage-${newId()}`);
+            try {
+              await this.downloadGithubSkill(
+                cached.source,
+                cached.revision,
+                item.relPath === "." ? null : item.relPath,
+                stage,
+                cached.tree
+              );
+              await pfs.rename(stage, join(this.dir, destination));
+            } catch (error) {
+              await removeTree(stage).catch(() => undefined);
+              throw error;
+            }
+            const id = newId();
+            installed.push({ id, path: destination });
+            const meta: SkillMetaFile = {
+              schema_version: MOBILE_SCHEMA_VERSION,
+              skill_id: id,
+              path: destination,
+              path_key: skillPathKey(destination),
+              enabled: true,
+              tags: [],
+              source: {
+                type: "git",
+                ref: session.originalUrl,
+                subpath: item.relPath === "." ? null : item.relPath,
+                branch: session.branch,
+              },
+            };
+            await writeText(join(this.dir, META, "skills", `${id}.json`), formatJson(meta));
+            installedIds.push(id);
           }
-          usedPaths.add(skillPathKey(destination));
-          const stage = join(CACHE_ROOT, `stage-${newId()}`);
-          try {
-            await this.downloadGithubSkill(
-              cached.source,
-              cached.revision,
-              item.relPath === "." ? null : item.relPath,
-              stage,
-              cached.tree
-            );
-            await pfs.rename(stage, join(this.dir, destination));
-          } catch (error) {
-            await removeTree(stage).catch(() => undefined);
-            throw error;
-          }
-          const id = newId();
-          const meta: SkillMetaFile = {
+          await writeText(join(this.dir, META, "schema.json"), formatJson({
             schema_version: MOBILE_SCHEMA_VERSION,
-            skill_id: id,
-            path: destination,
-            path_key: skillPathKey(destination),
-            enabled: true,
-            tags: [],
-            source: {
-              type: "git",
-              ref: session.originalUrl,
-              subpath: item.relPath === "." ? null : item.relPath,
-              branch: session.branch,
-            },
-          };
-          await writeText(join(this.dir, META, "skills", `${id}.json`), formatJson(meta));
-          installedIds.push(id);
+            app_min_version: "2.0.0",
+            created_by: "skills-manager",
+          }));
+          this.setUpdates(
+            installedIds.map((id) => ({
+              id,
+              status: "up_to_date",
+              resolvedUrl: session.cloneUrl,
+              revision: session.revision,
+            }))
+          );
+        } catch (error) {
+          for (const installedSkill of installed.reverse()) {
+            await removeTree(join(this.dir, installedSkill.path)).catch(() => undefined);
+            await removeTree(
+              join(this.dir, META, "skills", `${installedSkill.id}.json`)
+            ).catch(() => undefined);
+          }
+          throw error;
         }
-        await writeText(join(this.dir, META, "schema.json"), formatJson({
-          schema_version: MOBILE_SCHEMA_VERSION,
-          app_min_version: "2.0.0",
-          created_by: "skills-manager",
-        }));
-        this.setUpdates(
-          installedIds.map((id) => ({
-            id,
-            status: "up_to_date",
-            resolvedUrl: session.cloneUrl,
-            revision: session.revision,
-          }))
-        );
       }, `mobile: install ${items.length} upstream skill${items.length === 1 ? "" : "s"}`);
       if (installedIds.length === 0) {
         throw new MobileGitError("没有可安装的 Skill", "INVALID_REPO");
@@ -1479,81 +1502,117 @@ export class AndroidGitRepository {
     const failures: string[] = [];
     let updatedCount = 0;
     const result = await this.mutate(async () => {
-      for (const group of groups.values()) {
-        try {
-          onProgress?.("正在检查上游提交…");
-          const head = await this.remoteBranchHead(group.source);
-          for (const skill of group.skills) {
-            const installedRevision = this.loadUpdateStates()[skill.id]?.revision;
-            if (installedRevision === head.revision) {
-              this.setUpdates([
-                {
-                  id: skill.id,
-                  status: "up_to_date",
-                  resolvedUrl: group.source.remoteUrl,
-                  revision: head.revision,
-                },
-              ]);
-              continue;
-            }
-            const stage = join(CACHE_ROOT, `stage-${newId()}`);
-            try {
+      const originalUpdateStates = this.loadUpdateStates();
+      const installed: Array<{
+        localDir: string;
+        backupDir: string;
+        metaPath: string;
+        originalMeta: string;
+      }> = [];
+      try {
+        for (const group of groups.values()) {
+          try {
+            onProgress?.("正在检查上游提交…");
+            const head = await this.remoteBranchHead(group.source);
+            for (const skill of group.skills) {
+              const installedRevision = this.loadUpdateStates()[skill.id]?.revision;
+              if (installedRevision === head.revision) {
+                this.setUpdates([
+                  {
+                    id: skill.id,
+                    status: "up_to_date",
+                    resolvedUrl: group.source.remoteUrl,
+                    revision: head.revision,
+                  },
+                ]);
+                continue;
+              }
+              const stage = join(CACHE_ROOT, `stage-${newId()}`);
               const localDir = join(this.dir, skill.path);
-              onProgress?.(`正在下载 ${skill.name}…`);
-              await this.downloadGithubSkill(
-                group.source,
-                head.revision,
-                skill.source.subpath,
-                stage
-              );
-              onProgress?.(`正在写入 ${skill.name}…`);
-              await removeTree(localDir);
-              await pfs.rename(stage, localDir);
-              await writeText(join(this.dir, META, "skills", `${skill.id}.json`), formatJson({
-                schema_version: MOBILE_SCHEMA_VERSION,
-                skill_id: skill.id,
-                path: skill.path,
-                path_key: skill.pathKey,
-                enabled: skill.enabled,
-                tags: skill.tags,
-                source: {
-                  type: "git",
-                  ref: skill.source.ref,
-                  subpath: skill.source.subpath,
-                  branch: head.branch,
-                },
-              } satisfies SkillMetaFile));
-              this.setUpdates([
-                {
-                  id: skill.id,
-                  status: "up_to_date",
-                  resolvedUrl: group.source.remoteUrl,
-                  revision: head.revision,
-                },
-              ]);
-              updatedCount++;
-            } catch (error) {
-              await removeTree(stage).catch(() => undefined);
-              const friendly = friendlyGitError(error);
-              if (friendly.code === "CANCELLED") throw friendly;
-              const message = friendly.message;
-              this.setUpdates([{ id: skill.id, status: "error", error: message }]);
-              failures.push(`${skill.name}: ${message}`);
+              const backupDir = join(CACHE_ROOT, `backup-${newId()}`);
+              const metaPath = join(this.dir, META, "skills", `${skill.id}.json`);
+              let originalMeta: string | null = null;
+              let backedUp = false;
+              let replaced = false;
+              try {
+                onProgress?.(`正在下载 ${skill.name}…`);
+                await this.downloadGithubSkill(
+                  group.source,
+                  head.revision,
+                  skill.source.subpath,
+                  stage
+                );
+                originalMeta = await readText(metaPath);
+                onProgress?.(`正在写入 ${skill.name}…`);
+                await pfs.rename(localDir, backupDir);
+                backedUp = true;
+                await pfs.rename(stage, localDir);
+                replaced = true;
+                await writeText(metaPath, formatJson({
+                  schema_version: MOBILE_SCHEMA_VERSION,
+                  skill_id: skill.id,
+                  path: skill.path,
+                  path_key: skill.pathKey,
+                  enabled: skill.enabled,
+                  tags: skill.tags,
+                  source: {
+                    type: "git",
+                    ref: skill.source.ref,
+                    subpath: skill.source.subpath,
+                    branch: head.branch,
+                  },
+                } satisfies SkillMetaFile));
+                installed.push({ localDir, backupDir, metaPath, originalMeta });
+                this.setUpdates([
+                  {
+                    id: skill.id,
+                    status: "up_to_date",
+                    resolvedUrl: group.source.remoteUrl,
+                    revision: head.revision,
+                  },
+                ]);
+                updatedCount++;
+              } catch (error) {
+                await removeTree(stage).catch(() => undefined);
+                if (replaced) await removeTree(localDir).catch(() => undefined);
+                if (backedUp && (await exists(backupDir))) {
+                  await pfs.rename(backupDir, localDir).catch(() => undefined);
+                }
+                if (originalMeta !== null) {
+                  await writeText(metaPath, originalMeta).catch(() => undefined);
+                }
+                const friendly = friendlyGitError(error);
+                if (friendly.code === "CANCELLED") throw friendly;
+                const message = friendly.message;
+                this.setUpdates([{ id: skill.id, status: "error", error: message }]);
+                failures.push(`${skill.name}: ${message}`);
+              }
             }
+          } catch (error) {
+            const friendly = friendlyGitError(error);
+            if (friendly.code === "CANCELLED") throw friendly;
+            const message = friendly.message;
+            this.setUpdates(
+              group.skills.map((skill) => ({
+                id: skill.id,
+                status: "error",
+                error: message,
+              }))
+            );
+            failures.push(...group.skills.map((skill) => `${skill.name}: ${message}`));
           }
-        } catch (error) {
-          const friendly = friendlyGitError(error);
-          if (friendly.code === "CANCELLED") throw friendly;
-          const message = friendly.message;
-          this.setUpdates(
-            group.skills.map((skill) => ({
-              id: skill.id,
-              status: "error",
-              error: message,
-            }))
-          );
-          failures.push(...group.skills.map((skill) => `${skill.name}: ${message}`));
         }
+      } catch (error) {
+        for (const installedSkill of installed.reverse()) {
+          await removeTree(installedSkill.localDir).catch(() => undefined);
+          await pfs.rename(installedSkill.backupDir, installedSkill.localDir).catch(() => undefined);
+          await writeText(installedSkill.metaPath, installedSkill.originalMeta).catch(() => undefined);
+        }
+        this.saveUpdateStates(originalUpdateStates);
+        throw error;
+      }
+      for (const installedSkill of installed) {
+        await removeTree(installedSkill.backupDir).catch(() => undefined);
       }
     }, `mobile: update ${selected.length} upstream skill${selected.length === 1 ? "" : "s"}`, onProgress);
 

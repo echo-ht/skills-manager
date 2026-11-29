@@ -118,7 +118,7 @@ export function RemoteInstaller({
               onClick={() => void preview()}
             >
               {loading ? <Loader2 className="spin" size={18} /> : <PackageSearch size={18} />}
-              {loading ? "正在克隆并扫描…" : "预览仓库"}
+              {loading ? "正在读取并扫描…" : "预览仓库"}
             </button>
           </>
         )

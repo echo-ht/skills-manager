@@ -163,6 +163,16 @@ async function seedRemote() {
   communityWork = pathJoin(tempRoot, "community-work");
   await writeSkillSeed(communityWork, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "skills/remote-alpha");
   await writeSkillSeed(communityWork, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "skills/remote-beta");
+  await mkdir(pathJoin(communityWork, "skills", "remote-alpha", "node_modules"), { recursive: true });
+  await writeFile(
+    pathJoin(communityWork, "skills", "remote-alpha", "node_modules", "noise.js"),
+    "throw new Error('must not be installed');\n"
+  );
+  await mkdir(pathJoin(communityWork, "skills", "remote-alpha", ".hub"), { recursive: true });
+  await writeFile(
+    pathJoin(communityWork, "skills", "remote-alpha", ".hub", "cache.json"),
+    "{}\n"
+  );
   runGit(["init", "-b", "main"], communityWork);
   runGit(["config", "user.name", "Community Author"], communityWork);
   runGit(["config", "user.email", "community@skills-manager.local"], communityWork);
@@ -459,6 +469,43 @@ describe("Android Git repository integration", () => {
     ).toThrow();
   });
 
+  it("rolls back a partially completed multi-skill install", async () => {
+    const preview = await repository.previewRemoteSkills(
+      "https://github.com/test/community.git"
+    );
+    const betaBlob = runGit([
+      "--git-dir",
+      communityRemote,
+      "rev-parse",
+      "main:skills/remote-beta/SKILL.md",
+    ]).trim();
+    httpRequest.mockImplementation(async (options) => {
+      if (options.url.endsWith(`/git/blobs/${betaBlob}`)) {
+        throw new Error("Network request failed");
+      }
+      return liveHttpRequest(options);
+    });
+
+    try {
+      await expect(
+        repository.installRemoteSkills(
+          preview,
+          preview.skills.map((skill) => ({ relPath: skill.relPath, name: skill.name }))
+        )
+      ).rejects.toThrow();
+    } finally {
+      httpRequest.mockImplementation(liveHttpRequest);
+    }
+
+    const afterFailure = await repository.snapshot();
+    const namesAfterFailure = afterFailure.skills.map((skill) => skill.name);
+    expect(namesAfterFailure).not.toContain("remote-alpha");
+    expect(namesAfterFailure).not.toContain("remote-beta");
+    const remoteTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
+    expect(remoteTree).not.toContain("remote-alpha/");
+    expect(remoteTree).not.toContain("remote-beta/");
+  });
+
   it("installs a skill from another GitHub repository and follows upstream updates", async () => {
     const preview = await repository.previewRemoteSkills(
       "https://github.com/test/community.git"
@@ -479,6 +526,10 @@ describe("Android Git repository integration", () => {
     expect(installedAlpha.source.ref).toBe("https://github.com/test/community.git");
     expect(installedAlpha.source.subpath).toBe("skills/remote-alpha");
     expect(installedAlpha.updateStatus).toBe("up_to_date");
+    const installedTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
+    expect(installedTree).toContain("remote-alpha/SKILL.md");
+    expect(installedTree).not.toContain("remote-alpha/node_modules/");
+    expect(installedTree).not.toContain("remote-alpha/.hub/");
 
     const updateStateKey = `skills-manager.mobile.updates.${repoStorageKey(serverUrl)}`;
     const savedUpdateStates = localStorage.getItem(updateStateKey);
@@ -548,6 +599,63 @@ describe("Android Git repository integration", () => {
     expect(
       afterUpdate.snapshot.skills.find((skill) => skill.id === installedAlpha.id)?.updateStatus
     ).toBe("up_to_date");
+  });
+
+  it("rolls back files and baselines when a multi-skill update is cancelled", async () => {
+    const preview = await repository.previewRemoteSkills(
+      "https://github.com/test/community.git"
+    );
+    const betaPreview = preview.skills.find((skill) => skill.name === "remote-beta")!;
+    const installed = await repository.installRemoteSkills(preview, [
+      { relPath: betaPreview.relPath, name: betaPreview.name },
+    ]);
+    const betaSkill = installed.snapshot.skills.find((skill) => skill.name === "remote-beta")!;
+    const alphaBefore = installed.snapshot.skills.find(
+      (skill) => skill.name === "remote-alpha"
+    )!;
+
+    await writeFile(
+      pathJoin(communityWork, "skills", "remote-alpha", "SKILL.md"),
+      '---\nname: "remote-alpha"\ndescription: "cancelled alpha"\n---\n\n# Cancelled alpha\n'
+    );
+    await writeFile(
+      pathJoin(communityWork, "skills", "remote-beta", "SKILL.md"),
+      '---\nname: "remote-beta"\ndescription: "cancelled beta"\n---\n\n# Cancelled beta\n'
+    );
+    runGit(["add", "-A"], communityWork);
+    runGit(["commit", "-m", "prepare cancelled update"], communityWork);
+    runGit(["push", "origin", "main"], communityWork);
+
+    const betaBlob = runGit([
+      "--git-dir",
+      communityRemote,
+      "rev-parse",
+      "main:skills/remote-beta/SKILL.md",
+    ]).trim();
+    httpRequest.mockImplementation(async (options) => {
+      if (options.url.endsWith(`/git/blobs/${betaBlob}`)) {
+        throw new Error("Request canceled");
+      }
+      return liveHttpRequest(options);
+    });
+    try {
+      await expect(
+        repository.updateRemoteSkills([alphaBefore.id, betaSkill.id])
+      ).rejects.toThrow();
+    } finally {
+      httpRequest.mockImplementation(liveHttpRequest);
+    }
+
+    const afterCancel = await repository.snapshot();
+    const alphaAfter = afterCancel.skills.find((skill) => skill.id === alphaBefore.id)!;
+    const betaAfter = afterCancel.skills.find((skill) => skill.id === betaSkill.id)!;
+    expect(alphaAfter.content).toContain("Updated upstream");
+    expect(alphaAfter.content).not.toContain("Cancelled alpha");
+    expect(betaAfter.content).toContain("remote-beta");
+    expect(betaAfter.content).not.toContain("Cancelled beta");
+    expect(alphaAfter.source.revision).toBe(alphaBefore.source.revision);
+    expect(betaAfter.source.revision).toBe(betaSkill.source.revision);
+    expect(afterCancel.sync.phase).not.toBe("dirty");
   });
 
   it("opens an existing clone when the network is unavailable", async () => {
