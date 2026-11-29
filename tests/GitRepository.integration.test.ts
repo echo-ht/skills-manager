@@ -1,7 +1,7 @@
 // @vitest-environment node
 import "fake-indexeddb/auto";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
@@ -163,6 +163,8 @@ async function seedRemote() {
   communityWork = pathJoin(tempRoot, "community-work");
   await writeSkillSeed(communityWork, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "skills/remote-alpha");
   await writeSkillSeed(communityWork, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "skills/remote-beta");
+  await symlink("SKILL.md", pathJoin(communityWork, "skills", "remote-alpha", "reference-link.md"));
+  await symlink("../remote-beta", pathJoin(communityWork, "skills", "remote-alpha", "beta-link"));
   await mkdir(pathJoin(communityWork, "skills", "remote-alpha", "node_modules"), { recursive: true });
   await writeFile(
     pathJoin(communityWork, "skills", "remote-alpha", "node_modules", "noise.js"),
@@ -539,6 +541,16 @@ describe("Android Git repository integration", () => {
     expect(installedAlpha.updateStatus).toBe("up_to_date");
     const installedTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
     expect(installedTree).toContain("remote-alpha/SKILL.md");
+    const installedLink = runGit([
+      "--git-dir",
+      remoteDir,
+      "ls-tree",
+      "-r",
+      "main",
+      "--",
+      "remote-alpha/reference-link.md",
+    ]);
+    expect(installedLink).toContain("120000 blob");
     expect(installedTree).not.toContain("remote-alpha/node_modules/");
     expect(installedTree).not.toContain("remote-alpha/.hub/");
 
@@ -624,6 +636,7 @@ describe("Android Git repository integration", () => {
     const alphaBefore = installed.snapshot.skills.find(
       (skill) => skill.name === "remote-alpha"
     )!;
+    expect(alphaBefore.content).toContain("Updated upstream");
 
     await writeFile(
       pathJoin(communityWork, "skills", "remote-alpha", "SKILL.md"),
@@ -637,15 +650,15 @@ describe("Android Git repository integration", () => {
     runGit(["commit", "-m", "prepare cancelled update"], communityWork);
     runGit(["push", "origin", "main"], communityWork);
 
-    const betaBlob = runGit([
+    const alphaBlob = runGit([
       "--git-dir",
       communityRemote,
       "rev-parse",
-      "main:skills/remote-beta/SKILL.md",
+      "main:skills/remote-alpha/SKILL.md",
     ]).trim();
     httpRequest.mockImplementation(async (options) => {
-      if (options.url.endsWith(`/git/blobs/${betaBlob}`)) {
-        throw new Error("Request canceled");
+      if (options.url.endsWith(`/git/blobs/${alphaBlob}`)) {
+        await repository.cancelNetworkOperations();
       }
       return liveHttpRequest(options);
     });

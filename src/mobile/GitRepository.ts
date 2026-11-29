@@ -64,12 +64,14 @@ interface GithubContentEntry {
   type: "file" | "dir" | "symlink" | "submodule";
   sha: string;
   size?: number;
+  mode?: string;
 }
 
 interface GithubTreeEntry {
   path: string;
   type: "blob" | "tree" | "commit";
   sha: string;
+  mode?: string;
 }
 
 interface GithubTreeResponse {
@@ -138,7 +140,7 @@ function safeRelativePath(value: string): string {
 
 async function exists(path: string): Promise<boolean> {
   try {
-    await pfs.stat(path);
+    await pfs.lstat(path);
     return true;
   } catch {
     return false;
@@ -166,7 +168,7 @@ async function readText(path: string): Promise<string> {
 
 async function removeTree(path: string): Promise<void> {
   if (!(await exists(path))) return;
-  const stat = await pfs.stat(path);
+  const stat = await pfs.lstat(path);
   if (!stat.isDirectory()) {
     await pfs.unlink(path);
     return;
@@ -183,9 +185,9 @@ async function walkFiles(root: string, maxDepth = 7): Promise<string[]> {
     for (const entry of await pfs.readdir(path)) {
       if (entry === ".git" || entry === META) continue;
       const child = join(path, entry);
-      const stat = await pfs.stat(child);
+      const stat = await pfs.lstat(child);
       if (stat.isDirectory()) await visit(child, depth + 1);
-      else if (stat.isFile()) output.push(child);
+      else if (stat.isFile() || stat.isSymbolicLink()) output.push(child);
     }
   }
   await visit(root, 0);
@@ -199,6 +201,14 @@ async function gitBlobSha(bytes: Uint8Array): Promise<string> {
   payload.set(bytes, header.length);
   const digest = await crypto.subtle.digest("SHA-1", payload);
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function worktreeBlobSha(path: string): Promise<string> {
+  const stat = await pfs.lstat(path);
+  const bytes = stat.isSymbolicLink()
+    ? new TextEncoder().encode(await pfs.readlink(path))
+    : await pfs.readFile(path);
+  return gitBlobSha(bytes);
 }
 
 async function cleanupRemotePreviews(): Promise<void> {
@@ -357,6 +367,7 @@ export class AndroidGitRepository {
   readonly dir: string;
   readonly repoKey: string;
   private readonly token: string;
+  private networkCancelled = false;
   private readonly remotePreviewSessions = new Map<
     string,
     {
@@ -372,6 +383,16 @@ export class AndroidGitRepository {
     this.token = token;
     this.repoKey = repoStorageKey(connection.remoteUrl);
     this.dir = join(REPO_ROOT, this.repoKey);
+  }
+
+  private beginNetworkOperation(): void {
+    this.networkCancelled = false;
+  }
+
+  private ensureNetworkOperationActive(): void {
+    if (this.networkCancelled) {
+      throw new MobileGitError("操作已取消，本地数据没有被覆盖。", "CANCELLED");
+    }
   }
 
   private updateStateKey(): string {
@@ -796,6 +817,7 @@ export class AndroidGitRepository {
 
   private async fetchRemote(): Promise<string | null> {
     try {
+      this.ensureNetworkOperationActive();
       await git.fetch({
         fs,
         http: nativeGitHttp,
@@ -805,6 +827,7 @@ export class AndroidGitRepository {
         singleBranch: true,
         onAuth: () => this.auth(),
       });
+      this.ensureNetworkOperationActive();
       return await this.remoteHead();
     } catch (error) {
       throw friendlyGitError(error);
@@ -822,6 +845,7 @@ export class AndroidGitRepository {
       return "dirty";
     }
     await this.fetchRemote();
+    this.ensureNetworkOperationActive();
     const remoteHead = await this.remoteHead();
     if (!localHead || !remoteHead || localHead === remoteHead) return "up-to-date";
     const remoteContainsLocal = await git.isDescendent({
@@ -831,6 +855,7 @@ export class AndroidGitRepository {
       ancestor: localHead,
     });
     if (remoteContainsLocal) {
+      this.ensureNetworkOperationActive();
       await git.pull({
         fs,
         http: nativeGitHttp,
@@ -841,6 +866,7 @@ export class AndroidGitRepository {
         author: APP_AUTHOR,
         onAuth: () => this.auth(),
       });
+      this.ensureNetworkOperationActive();
       return "updated";
     }
     const localContainsRemote = await git.isDescendent({
@@ -913,10 +939,12 @@ export class AndroidGitRepository {
     try {
       onProgress?.("正在检查主仓库远端…");
       const remoteAfterFetch = await this.fetchRemote();
+      this.ensureNetworkOperationActive();
       const localHead = await this.localHead();
       if (remoteAfterFetch && localHead !== remoteAfterFetch) {
         await this.mergeRemoteSafely();
       }
+      this.ensureNetworkOperationActive();
       onProgress?.("正在推送主仓库…");
       await git.push({
         fs,
@@ -932,6 +960,8 @@ export class AndroidGitRepository {
       const friendly = friendlyGitError(error);
       if (friendly.code === "CONFLICT") {
         notice = "已保存到本地 Git，但远端有新提交且无法安全自动合并。改动没有丢失。";
+      } else if (friendly.code === "CANCELLED") {
+        notice = "已提交到本地 Git；推送已取消，稍后点击“立即同步”即可继续推送。";
       } else if (friendly.code === "NETWORK") {
         notice = "已提交到本地 Git；当前无法连接 GitHub，恢复网络后点“立即同步”即可推送。";
       } else {
@@ -943,7 +973,9 @@ export class AndroidGitRepository {
   }
 
   async sync(): Promise<MutationResult> {
+    this.beginNetworkOperation();
     const result = await this.fastForwardIfPossible();
+    this.ensureNetworkOperationActive();
     if (result === "dirty") return this.checkpoint("mobile: commit interrupted local changes");
     if (result === "diverged") {
       throw new MobileGitError(
@@ -960,10 +992,12 @@ export class AndroidGitRepository {
   }
 
   async forceSyncRemote(): Promise<MutationResult> {
+    this.beginNetworkOperation();
     const remoteHead = await this.fetchRemote();
     if (!remoteHead) {
       throw new MobileGitError("远端分支没有可同步的提交", "INVALID_REPO");
     }
+    this.ensureNetworkOperationActive();
     await git.writeRef({
       fs,
       dir: this.dir,
@@ -994,6 +1028,7 @@ export class AndroidGitRepository {
     message: string,
     onProgress?: (message: string) => void
   ): Promise<MutationResult> {
+    this.beginNetworkOperation();
     await this.commitWorktree("mobile: checkpoint interrupted local changes");
     await action();
     onProgress?.("正在写入本地 Git…");
@@ -1014,6 +1049,7 @@ export class AndroidGitRepository {
         symrefs: true,
         onAuth: () => this.auth(),
       });
+      this.ensureNetworkOperationActive();
       const headRef = refs.find((ref) => ref.ref === "HEAD");
       const branch =
         source.branch ||
@@ -1031,6 +1067,7 @@ export class AndroidGitRepository {
   }
 
   private async githubApi<T>(path: string): Promise<T> {
+    this.ensureNetworkOperationActive();
     const response = await nativeGitHttp.request({
       url: `https://api.github.com${path}`,
       method: "GET",
@@ -1043,6 +1080,7 @@ export class AndroidGitRepository {
       fetchOptions: { timeoutMs: 30_000 },
     });
     const bytes = await collectBody(response.body);
+    this.ensureNetworkOperationActive();
     const text = new TextDecoder().decode(bytes);
     if (response.statusCode >= 400) {
       let message = `GitHub API ${response.statusCode}`;
@@ -1101,16 +1139,21 @@ export class AndroidGitRepository {
     source: ParsedInstallSource,
     revision: string,
     repositoryPath: string | null
-  ): Promise<Array<{ path: string; sha: string }>> {
+  ): Promise<Array<{ path: string; sha: string; mode?: string }>> {
     const rootPath = repositoryPath ? safeRepoRelativePath(repositoryPath) : "";
-    const files: Array<{ path: string; sha: string }> = [];
+    const files: Array<{ path: string; sha: string; mode?: string }> = [];
     const collect = async (remotePath: string | null) => {
+      this.ensureNetworkOperationActive();
       const entries = await this.githubContents(source, revision, remotePath);
       for (const entry of entries) {
         if (isIgnoredRemotePath(entry.path)) continue;
         if (entry.type === "dir") await collect(entry.path);
         else if (entry.type === "file" || entry.type === "symlink") {
-          files.push({ path: entry.path, sha: entry.sha });
+          files.push({
+            path: entry.path,
+            sha: entry.sha,
+            mode: entry.type === "symlink" ? "120000" : entry.mode,
+          });
         }
       }
     };
@@ -1136,15 +1179,24 @@ export class AndroidGitRepository {
                 ? entry.path.startsWith(`${rootPath}/`)
                 : true)
           )
-          .map((entry) => ({ path: entry.path, sha: entry.sha }))
+          .map((entry) => ({ path: entry.path, sha: entry.sha, mode: entry.mode }))
       : await this.collectGithubFiles(source, revision, repositoryPath);
 
     if (!files.some((entry) => /(?:^|\/)skill\.md$/i.test(entry.path))) {
       throw new MobileGitError("上游已不存在这个 Skill 目录", "INVALID_REPO");
     }
+    if (
+      files.some(
+        (entry) =>
+          entry.mode === "120000" && /(?:^|\/)skill\.md$/i.test(entry.path)
+      )
+    ) {
+      throw new MobileGitError("上游 SKILL.md 不能是符号链接", "INVALID_REPO");
+    }
     await removeTree(destination);
     await mkdirp(destination);
     for (let index = 0; index < files.length; index += 4) {
+      this.ensureNetworkOperationActive();
       const batch = files.slice(index, index + 4);
       const downloaded = await Promise.all(
         batch.map(async (entry) => {
@@ -1157,18 +1209,25 @@ export class AndroidGitRepository {
           return { entry, bytes: base64ToBytes(blob.content) };
         })
       );
+      this.ensureNetworkOperationActive();
       for (const { entry, bytes } of downloaded) {
         const relative = rootPath && entry.path.startsWith(`${rootPath}/`)
           ? entry.path.slice(rootPath.length + 1)
           : entry.path;
         if (!relative) continue;
-        await mkdirp(dirname(join(destination, relative)));
-        await pfs.writeFile(join(destination, relative), bytes);
+        const outputPath = join(destination, relative);
+        await mkdirp(dirname(outputPath));
+        if (entry.mode === "120000") {
+          await pfs.symlink(new TextDecoder().decode(bytes), outputPath);
+        } else {
+          await pfs.writeFile(outputPath, bytes);
+        }
       }
     }
   }
 
   async previewRemoteSkills(repoUrl: string): Promise<RemoteInstallSession> {
+    this.beginNetworkOperation();
     const source = parseInstallSource(repoUrl);
     const head = await this.remoteBranchHead(source);
     const tree = await this.githubTree(source, head.revision);
@@ -1179,6 +1238,7 @@ export class AndroidGitRepository {
       .filter(
         (entry) =>
           entry.type === "blob" &&
+          entry.mode !== "120000" &&
           /(?:^|\/)skill\.md$/i.test(entry.path) &&
           (!rootPrefix || entry.path.startsWith(rootPrefix)) &&
           !isIgnoredRemotePath(entry.path)
@@ -1267,12 +1327,14 @@ export class AndroidGitRepository {
     }
     const installedIds: string[] = [];
     const result = await this.mutate(async () => {
+      const originalUpdateStates = this.loadUpdateStates();
       const currentSkills = await this.loadSkills();
       const usedPaths = new Set(currentSkills.map((skill) => skill.pathKey));
       const uniqueItems = [...new Map(items.map((item) => [item.relPath, item])).values()];
       const installed: Array<{ id: string; path: string }> = [];
       try {
         for (const item of uniqueItems) {
+          this.ensureNetworkOperationActive();
           const preview = session.skills.find((skill) => skill.relPath === item.relPath);
           if (!preview) continue;
           const preferredName = item.name.trim() || preview?.name || "skill";
@@ -1332,6 +1394,7 @@ export class AndroidGitRepository {
             revision: session.revision,
           }))
         );
+        this.ensureNetworkOperationActive();
       } catch (error) {
         for (const installedSkill of installed.reverse()) {
           await removeTree(join(this.dir, installedSkill.path)).catch(() => undefined);
@@ -1339,6 +1402,7 @@ export class AndroidGitRepository {
             join(this.dir, META, "skills", `${installedSkill.id}.json`)
           ).catch(() => undefined);
         }
+        this.saveUpdateStates(originalUpdateStates);
         throw error;
       }
     }, `mobile: install ${items.length} upstream skill${items.length === 1 ? "" : "s"}`);
@@ -1350,6 +1414,7 @@ export class AndroidGitRepository {
   }
 
   async checkRemoteUpdates(): Promise<MutationResult> {
+    this.beginNetworkOperation();
     const allSkills = await this.loadSkills();
     const skipped = allSkills.filter(
       (skill) => skill.source.type !== "git" || !skill.source.ref
@@ -1401,9 +1466,11 @@ export class AndroidGitRepository {
     let unknownCount = 0;
     const storedUpdates = this.loadUpdateStates();
     for (const group of groups.values()) {
+      this.ensureNetworkOperationActive();
       try {
         const head = await this.remoteBranchHead(group.source);
         for (const skill of group.skills) {
+          this.ensureNetworkOperationActive();
           try {
             const installedRevision =
               storedUpdates[skill.id]?.revision ?? skill.source.revision;
@@ -1508,10 +1575,12 @@ export class AndroidGitRepository {
       }> = [];
       try {
         for (const group of groups.values()) {
+          this.ensureNetworkOperationActive();
           try {
             onProgress?.("正在检查上游提交…");
             const head = await this.remoteBranchHead(group.source);
             for (const skill of group.skills) {
+              this.ensureNetworkOperationActive();
               const installedRevision = this.loadUpdateStates()[skill.id]?.revision;
               if (installedRevision === head.revision) {
                 this.setUpdates([
@@ -1608,6 +1677,7 @@ export class AndroidGitRepository {
         this.saveUpdateStates(originalUpdateStates);
         throw error;
       }
+      this.ensureNetworkOperationActive();
       for (const installedSkill of installed) {
         await removeTree(installedSkill.backupDir).catch(() => undefined);
       }
@@ -1653,7 +1723,7 @@ export class AndroidGitRepository {
     const localEntries = await Promise.all(
       localFiles.map(async (file) => {
         const relative = file.slice(localDir.length + 1);
-        return [relative, await gitBlobSha(await pfs.readFile(file))] as const;
+        return [relative, await worktreeBlobSha(file)] as const;
       })
     );
     const localMap = new Map(localEntries);
@@ -1664,6 +1734,7 @@ export class AndroidGitRepository {
   }
 
   async establishRemoteBaseline(skillId: string): Promise<MutationResult> {
+    this.beginNetworkOperation();
     const skill = (await this.loadSkills()).find((candidate) => candidate.id === skillId);
     if (!skill || skill.source.type !== "git" || !skill.source.ref) {
       throw new MobileGitError("这个 Skill 没有可比较的 GitHub 上游", "INVALID_REPO");
@@ -1672,6 +1743,7 @@ export class AndroidGitRepository {
     source.branch = skill.source.branch || source.branch;
     const head = await this.remoteBranchHead(source);
     const same = await this.skillMatchesRemote(skill, source, head.revision);
+    this.ensureNetworkOperationActive();
     this.setUpdates([
       same
         ? {
@@ -1699,6 +1771,7 @@ export class AndroidGitRepository {
   async establishAllRemoteBaselines(
     onProgress?: (message: string) => void
   ): Promise<MutationResult> {
+    this.beginNetworkOperation();
     const candidates = (await this.loadSkills()).filter(
       (skill) =>
         skill.updateStatus === "unknown" &&
@@ -1738,13 +1811,16 @@ export class AndroidGitRepository {
     let available = 0;
     const failures: string[] = [];
     for (const group of groups.values()) {
+      this.ensureNetworkOperationActive();
       try {
         onProgress?.("正在读取上游提交…");
         const head = await this.remoteBranchHead(group.source);
         for (const skill of group.skills) {
+          this.ensureNetworkOperationActive();
           try {
             onProgress?.(`正在比较 ${skill.name}…`);
             const same = await this.skillMatchesRemote(skill, group.source, head.revision);
+            this.ensureNetworkOperationActive();
             if (same) matched++;
             else available++;
             this.setUpdates([
@@ -1797,6 +1873,7 @@ export class AndroidGitRepository {
   }
 
   async cancelNetworkOperations(): Promise<void> {
+    this.networkCancelled = true;
     if (isNativeAndroid()) await NativeGitHttp.cancel();
   }
 
