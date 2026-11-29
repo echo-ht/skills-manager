@@ -205,23 +205,6 @@ async function removeTree(path: string): Promise<void> {
   await pfs.rmdir(path);
 }
 
-async function walkFiles(root: string, maxDepth = 7): Promise<string[]> {
-  if (!(await exists(root))) return [];
-  const output: string[] = [];
-  async function visit(path: string, depth: number) {
-    if (depth > maxDepth) return;
-    for (const entry of await pfs.readdir(path)) {
-      if (entry === ".git" || entry === META) continue;
-      const child = join(path, entry);
-      const stat = await pfs.lstat(child);
-      if (stat.isDirectory()) await visit(child, depth + 1);
-      else if (stat.isFile() || stat.isSymbolicLink()) output.push(child);
-    }
-  }
-  await visit(root, 0);
-  return output;
-}
-
 async function walkAllFiles(root: string): Promise<string[]> {
   if (!(await exists(root))) return [];
   const output: string[] = [];
@@ -298,8 +281,10 @@ async function ensurePackageEntry(
     const relative = file.slice(root.length + 1);
     const childDir = dirname(relative);
     if (!childDir || childDir === ".") continue;
-    const markdown = await readText(file);
-    const parsed = parseSkillMarkdown(markdown);
+    const stat = await pfs.lstat(file);
+    const parsed = stat.isSymbolicLink()
+      ? { name: null, description: null }
+      : parseSkillMarkdown(await readText(file));
     childSkills.push({
       name: parsed.name || childDir.split("/").filter(Boolean).pop() || childDir,
       path: childDir,
@@ -597,7 +582,12 @@ export class AndroidGitRepository {
         const changes = await repo.collectLocalChanges(savedState.entries);
         if (changes.uploads.length === 0 && changes.deletions.length === 0) {
           if (current.head !== savedState.head || current.treeSha !== savedState.treeSha) {
-            await repo.hydrateRemoteState(current, onProgress);
+            if (savedState.branch === current.branch) {
+              await repo.applyRemoteMerge(savedState, current, new Set());
+              await repo.saveRemoteState(current);
+            } else {
+              await repo.hydrateRemoteState(current, onProgress);
+            }
           } else {
             await repo.saveRemoteState(current);
           }
@@ -714,7 +704,7 @@ export class AndroidGitRepository {
             await pfs.symlink(new TextDecoder().decode(bytes), output);
           } else {
             await pfs.writeFile(output, bytes);
-            if (entry.mode === "100755") await pfs.chmod(output, 0o755);
+            await pfs.chmod(output, entry.mode === "100755" ? 0o755 : 0o644);
           }
         }
         onProgress?.(
@@ -873,19 +863,29 @@ export class AndroidGitRepository {
     // The metadata directory is the source of truth for desktop backups.
     // This fallback keeps an arbitrary skills repository editable before its
     // first mobile write creates metadata.
-    const files = await walkFiles(this.dir);
-    for (const file of files) {
-      if (!/\/(?:SKILL|skill)\.md$/i.test(file)) continue;
-      const relativePath = file.slice(this.dir.length + 1);
-      const skillPath = dirname(relativePath);
-      if (!skillPath || skillPath.startsWith(".skills-manager/")) continue;
-      const markdown = await readText(file);
+    for (const entry of await pfs.readdir(this.dir)) {
+      if (entry.startsWith(".")) continue;
+      const skillDir = join(this.dir, entry);
+      const stat = await pfs.lstat(skillDir);
+      if (!stat.isDirectory()) continue;
+      const files = await walkAllFiles(skillDir);
+      const rootDocument = files.find(
+        (file) => dirname(file) === skillDir && /(?:SKILL|skill)\.md$/i.test(file)
+      );
+      const document =
+        rootDocument ??
+        files.find((file) => /(?:^|\/)(?:SKILL|skill)\.md$/i.test(file));
+      if (!document) continue;
+      const skillPath = entry;
+      const markdown = await readText(document);
       const parsed = parseSkillMarkdown(markdown);
-      const fallbackName = skillPath.split("/").filter(Boolean).pop() || skillPath;
+      const fallbackName = rootDocument
+        ? parsed.name || skillPath
+        : skillPath;
       const id = `mobile-${repoStorageKey(skillPath)}`;
       skills.push({
         id,
-        name: parsed.name || fallbackName,
+        name: fallbackName,
         description: parsed.description,
         path: skillPath,
         pathKey: skillPathKey(skillPath),
@@ -1040,8 +1040,17 @@ export class AndroidGitRepository {
         if (remote?.sha === upload.sha && remote.mode === upload.mode) continue;
         if (
           base &&
+          !remote &&
+          (base.sha !== upload.sha || base.mode !== upload.mode)
+        ) {
+          throw new MobileGitError(
+            `远端删除了本地已修改文件 ${upload.path}，为避免覆盖已停止提交`,
+            "CONFLICT"
+          );
+        }
+        if (
           remote &&
-          (base.sha !== remote.sha || base.mode !== remote.mode) &&
+          (base?.sha !== remote.sha || base?.mode !== remote.mode) &&
           (remote.sha !== upload.sha || remote.mode !== upload.mode)
         ) {
           throw new MobileGitError(
@@ -1070,7 +1079,12 @@ export class AndroidGitRepository {
 
       if (uploads.length === 0 && deletions.length === 0) {
         if (current.head !== baseState.head || current.treeSha !== baseState.treeSha) {
-          await this.hydrateRemoteState(current);
+          if (baseState.branch === current.branch) {
+            await this.applyRemoteMerge(baseState, current, new Set());
+            await this.saveRemoteState(current);
+          } else {
+            await this.hydrateRemoteState(current);
+          }
         } else {
           await this.saveRemoteState(current);
         }
@@ -1251,7 +1265,7 @@ export class AndroidGitRepository {
           await pfs.symlink(new TextDecoder().decode(bytes), output);
         } else {
           await pfs.writeFile(output, bytes);
-          if (entry.mode === "100755") await pfs.chmod(output, 0o755);
+          await pfs.chmod(output, entry.mode === "100755" ? 0o755 : 0o644);
         }
       }
     }
@@ -1321,8 +1335,17 @@ export class AndroidGitRepository {
       } catch {
         // Keep the HTTP status when GitHub did not return JSON.
       }
+      const remainingHeader = Object.entries(response.headers).find(
+        ([name]) => name.toLowerCase() === "x-ratelimit-remaining"
+      )?.[1];
+      const rateLimited =
+        response.statusCode === 429 ||
+        (response.statusCode === 403 &&
+          (String(remainingHeader) === "0" || /rate limit/i.test(message)));
       const code =
-        response.statusCode === 401 || response.statusCode === 403
+        rateLimited
+          ? "NETWORK"
+          : response.statusCode === 401 || response.statusCode === 403
           ? "AUTH"
           : response.statusCode === 404
             ? "INVALID_REPO"
@@ -1436,7 +1459,7 @@ export class AndroidGitRepository {
           await pfs.symlink(new TextDecoder().decode(bytes), outputPath);
         } else {
           await pfs.writeFile(outputPath, bytes);
-          if (entry.mode === "100755") await pfs.chmod(outputPath, 0o755);
+          await pfs.chmod(outputPath, entry.mode === "100755" ? 0o755 : 0o644);
         }
       }
     }
@@ -1934,7 +1957,7 @@ export class AndroidGitRepository {
         rootPath && file.path.startsWith(`${rootPath}/`)
           ? file.path.slice(rootPath.length + 1)
           : file.path,
-        file.sha,
+        `${file.mode || "100644"}:${file.sha}`,
       ])
     );
     const localDir = join(this.dir, skill.path);
@@ -1942,7 +1965,13 @@ export class AndroidGitRepository {
     const localEntries = await Promise.all(
       localFiles.map(async (file) => {
         const relative = file.slice(localDir.length + 1);
-        return [relative, await worktreeBlobSha(file)] as const;
+        const stat = await pfs.lstat(file);
+        const mode = stat.isSymbolicLink()
+          ? "120000"
+          : stat.mode & 0o111
+            ? "100755"
+            : "100644";
+        return [relative, `${mode}:${await worktreeBlobSha(file)}`] as const;
       })
     );
     const localMap = new Map(localEntries);

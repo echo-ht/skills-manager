@@ -621,6 +621,41 @@ describe("Android Git repository integration", () => {
     ).toContain("Refresh recovery");
   });
 
+  it("does not overwrite a path created remotely after the local baseline", async () => {
+    httpRequest.mockImplementation(async (options) => {
+      if (
+        (options.method === "POST" || options.method === "PATCH") &&
+        options.url.startsWith("https://api.github.com/repos/test/skills/")
+      ) {
+        throw new Error("Network request failed");
+      }
+      return liveHttpRequest(options);
+    });
+    const queued = await repository.saveSkill({
+      name: "collision",
+      description: "local version",
+      tags: [],
+      content: "# Local collision",
+    });
+    expect(queued.pushed).toBe(false);
+
+    commitFileToBare(
+      remoteDir,
+      "main",
+      "collision/SKILL.md",
+      "# Remote collision\n",
+      "remote collision"
+    );
+
+    httpRequest.mockImplementation(liveHttpRequest);
+    const conflicted = await repository.sync();
+    expect(conflicted.pushed).toBe(false);
+    expect(conflicted.notice).toContain("冲突");
+    expect(
+      runGit(["--git-dir", remoteDir, "show", "main:collision/SKILL.md"])
+    ).toContain("Remote collision");
+  });
+
   it("force sync discards every pending local change and restores the remote worktree", async () => {
     httpRequest.mockImplementation(async (options) => {
       if (
@@ -817,6 +852,27 @@ describe("Android Git repository integration", () => {
     expect(
       afterUpdate.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
     ).toBe("up_to_date");
+
+    await chmod(pathJoin(communityWork, "skills", "remote-alpha", "run.sh"), 0o644);
+    runGit(["add", "-A"], communityWork);
+    runGit(["commit", "-m", "remove executable mode"], communityWork);
+    runGit(["push", "origin", "main"], communityWork);
+    const modeCheck = await repository.checkRemoteUpdates();
+    expect(
+      modeCheck.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
+    ).toBe("update_available");
+    await repository.updateRemoteSkills([installedPackage.id]);
+    expect(
+      runGit([
+        "--git-dir",
+        remoteDir,
+        "ls-tree",
+        "-r",
+        "main",
+        "--",
+        "community/skills/remote-alpha/run.sh",
+      ])
+    ).toContain("100644 blob");
   });
 
   it("rolls back every package when a multi-package update is cancelled", async () => {
@@ -905,6 +961,28 @@ describe("Android Git repository integration", () => {
     expect(saved.notice).toContain("保存在手机上");
     expect(saved.snapshot.skills.some((skill) => skill.name === "offline-edit")).toBe(true);
     expect(saved.snapshot.sync.phase).toBe("dirty");
+    httpRequest.mockImplementation(liveHttpRequest);
+  });
+
+  it("opens the cache when GitHub rate-limits API requests", async () => {
+    httpRequest.mockImplementation(async () => ({
+      ...apiJson({ message: "API rate limit exceeded" }, 403),
+      headers: {
+        "content-type": "application/json",
+        "x-ratelimit-remaining": "0",
+      },
+    }));
+    const limited = await RepositoryClass.connectConnection(
+      {
+        owner: "test",
+        repo: "skills",
+        branch: "main",
+        remoteUrl: serverUrl,
+      },
+      "test-token"
+    );
+    const snapshot = await limited.snapshot();
+    expect(snapshot.skills.some((skill) => skill.name === "offline-edit")).toBe(true);
     httpRequest.mockImplementation(liveHttpRequest);
   });
 });
