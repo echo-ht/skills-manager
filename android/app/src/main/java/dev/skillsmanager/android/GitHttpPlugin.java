@@ -88,7 +88,6 @@ public class GitHttpPlugin extends Plugin {
 
                 @Override
                 public void onResponse(Call callHandle, Response response) {
-                    activeCalls.remove(callHandle);
                     try (response) {
                         byte[] bytes = response.body() == null ? new byte[0] : response.body().bytes();
                         JSObject resultHeaders = new JSObject();
@@ -103,6 +102,8 @@ public class GitHttpPlugin extends Plugin {
                         call.resolve(result);
                     } catch (Exception exception) {
                         call.reject("Could not read Git HTTP response: " + exception.getMessage(), "NETWORK", exception);
+                    } finally {
+                        activeCalls.remove(callHandle);
                     }
                 }
             });

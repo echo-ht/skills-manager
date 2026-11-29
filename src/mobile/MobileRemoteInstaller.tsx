@@ -16,6 +16,7 @@ interface RemoteInstallerProps {
     items: RemoteSkillInstallItem[]
   ) => Promise<boolean>;
   onCancelPreview: (tempDir: string) => Promise<void>;
+  onCancelOperation: () => Promise<void>;
   onClose: () => void;
 }
 
@@ -25,6 +26,7 @@ export function RemoteInstaller({
   onPreview,
   onInstall,
   onCancelPreview,
+  onCancelOperation,
   onClose,
 }: RemoteInstallerProps) {
   const [url, setUrl] = useState("");
@@ -72,11 +74,19 @@ export function RemoteInstaller({
     if (installed) onClose();
   };
 
+  const cancelOrClose = () => {
+    if (loading || busy) {
+      void onCancelOperation();
+      return;
+    }
+    void close();
+  };
+
   return (
     <MobileSheet
       open={open}
       title="从 GitHub 安装"
-      description="克隆别人的公开仓库或你有权限访问的私有仓库，选择需要的 Skill 安装到当前管理的仓库。"
+      description="读取公开仓库或你有权限访问的私有仓库，选择需要的 Skill 安装到当前管理的仓库。"
       fullScreen
       closeDisabled={loading || busy}
       onClose={() => void close()}
@@ -86,10 +96,10 @@ export function RemoteInstaller({
             <button
               className="mobile-button mobile-button-text"
               type="button"
-              disabled={loading || busy}
-              onClick={() => void close()}
+              disabled={loading}
+              onClick={cancelOrClose}
             >
-              取消
+              {busy ? "取消安装" : "取消"}
             </button>
             <button
               className="mobile-button mobile-button-filled"
@@ -106,10 +116,10 @@ export function RemoteInstaller({
             <button
               className="mobile-button mobile-button-text"
               type="button"
-              disabled={loading}
-              onClick={() => void close()}
+              disabled={busy}
+              onClick={cancelOrClose}
             >
-              取消
+              {loading ? "取消预览" : "取消"}
             </button>
             <button
               className="mobile-button mobile-button-filled"

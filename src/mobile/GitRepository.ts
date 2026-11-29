@@ -1265,91 +1265,88 @@ export class AndroidGitRepository {
     if (!cached) {
       throw new MobileGitError("上游预览已失效，请重新预览", "INVALID_REPO");
     }
-    try {
-      const installedIds: string[] = [];
-      const result = await this.mutate(async () => {
-        const currentSkills = await this.loadSkills();
-        const usedPaths = new Set(currentSkills.map((skill) => skill.pathKey));
-        const uniqueItems = [...new Map(items.map((item) => [item.relPath, item])).values()];
-        const installed: Array<{ id: string; path: string }> = [];
-        try {
-          for (const item of uniqueItems) {
-            const preview = session.skills.find((skill) => skill.relPath === item.relPath);
-            if (!preview) continue;
-            const preferredName = item.name.trim() || preview?.name || "skill";
-            const base = slugifySkillName(preferredName);
-            let destination = base;
-            let suffix = 2;
-            while (
-              usedPaths.has(skillPathKey(destination)) ||
-              (await exists(join(this.dir, destination)))
-            ) {
-              destination = `${base}-${suffix++}`;
-            }
-            usedPaths.add(skillPathKey(destination));
-            const stage = join(CACHE_ROOT, `stage-${newId()}`);
-            try {
-              await this.downloadGithubSkill(
-                cached.source,
-                cached.revision,
-                item.relPath === "." ? null : item.relPath,
-                stage,
-                cached.tree
-              );
-              await pfs.rename(stage, join(this.dir, destination));
-            } catch (error) {
-              await removeTree(stage).catch(() => undefined);
-              throw error;
-            }
-            const id = newId();
-            installed.push({ id, path: destination });
-            const meta: SkillMetaFile = {
-              schema_version: MOBILE_SCHEMA_VERSION,
-              skill_id: id,
-              path: destination,
-              path_key: skillPathKey(destination),
-              enabled: true,
-              tags: [],
-              source: {
-                type: "git",
-                ref: session.originalUrl,
-                subpath: item.relPath === "." ? null : item.relPath,
-                branch: session.branch,
-              },
-            };
-            await writeText(join(this.dir, META, "skills", `${id}.json`), formatJson(meta));
-            installedIds.push(id);
+    const installedIds: string[] = [];
+    const result = await this.mutate(async () => {
+      const currentSkills = await this.loadSkills();
+      const usedPaths = new Set(currentSkills.map((skill) => skill.pathKey));
+      const uniqueItems = [...new Map(items.map((item) => [item.relPath, item])).values()];
+      const installed: Array<{ id: string; path: string }> = [];
+      try {
+        for (const item of uniqueItems) {
+          const preview = session.skills.find((skill) => skill.relPath === item.relPath);
+          if (!preview) continue;
+          const preferredName = item.name.trim() || preview?.name || "skill";
+          const base = slugifySkillName(preferredName);
+          let destination = base;
+          let suffix = 2;
+          while (
+            usedPaths.has(skillPathKey(destination)) ||
+            (await exists(join(this.dir, destination)))
+          ) {
+            destination = `${base}-${suffix++}`;
           }
-          await writeText(join(this.dir, META, "schema.json"), formatJson({
+          usedPaths.add(skillPathKey(destination));
+          const stage = join(CACHE_ROOT, `stage-${newId()}`);
+          try {
+            await this.downloadGithubSkill(
+              cached.source,
+              cached.revision,
+              item.relPath === "." ? null : item.relPath,
+              stage,
+              cached.tree
+            );
+            await pfs.rename(stage, join(this.dir, destination));
+          } catch (error) {
+            await removeTree(stage).catch(() => undefined);
+            throw error;
+          }
+          const id = newId();
+          installed.push({ id, path: destination });
+          const meta: SkillMetaFile = {
             schema_version: MOBILE_SCHEMA_VERSION,
-            app_min_version: "2.0.0",
-            created_by: "skills-manager",
-          }));
-          this.setUpdates(
-            installedIds.map((id) => ({
-              id,
-              status: "up_to_date",
-              resolvedUrl: session.cloneUrl,
-              revision: session.revision,
-            }))
-          );
-        } catch (error) {
-          for (const installedSkill of installed.reverse()) {
-            await removeTree(join(this.dir, installedSkill.path)).catch(() => undefined);
-            await removeTree(
-              join(this.dir, META, "skills", `${installedSkill.id}.json`)
-            ).catch(() => undefined);
-          }
-          throw error;
+            skill_id: id,
+            path: destination,
+            path_key: skillPathKey(destination),
+            enabled: true,
+            tags: [],
+            source: {
+              type: "git",
+              ref: session.originalUrl,
+              subpath: item.relPath === "." ? null : item.relPath,
+              branch: session.branch,
+            },
+          };
+          await writeText(join(this.dir, META, "skills", `${id}.json`), formatJson(meta));
+          installedIds.push(id);
         }
-      }, `mobile: install ${items.length} upstream skill${items.length === 1 ? "" : "s"}`);
-      if (installedIds.length === 0) {
-        throw new MobileGitError("没有可安装的 Skill", "INVALID_REPO");
+        await writeText(join(this.dir, META, "schema.json"), formatJson({
+          schema_version: MOBILE_SCHEMA_VERSION,
+          app_min_version: "2.0.0",
+          created_by: "skills-manager",
+        }));
+        this.setUpdates(
+          installedIds.map((id) => ({
+            id,
+            status: "up_to_date",
+            resolvedUrl: session.cloneUrl,
+            revision: session.revision,
+          }))
+        );
+      } catch (error) {
+        for (const installedSkill of installed.reverse()) {
+          await removeTree(join(this.dir, installedSkill.path)).catch(() => undefined);
+          await removeTree(
+            join(this.dir, META, "skills", `${installedSkill.id}.json`)
+          ).catch(() => undefined);
+        }
+        throw error;
       }
-      return result;
-    } finally {
-      this.remotePreviewSessions.delete(session.tempDir);
+    }, `mobile: install ${items.length} upstream skill${items.length === 1 ? "" : "s"}`);
+    if (installedIds.length === 0) {
+      throw new MobileGitError("没有可安装的 Skill", "INVALID_REPO");
     }
+    this.remotePreviewSessions.delete(session.tempDir);
+    return result;
   }
 
   async checkRemoteUpdates(): Promise<MutationResult> {

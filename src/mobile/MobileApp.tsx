@@ -273,7 +273,9 @@ export function MobileApp() {
         return;
       }
       if (sheetRef.current) {
-        setSheet(null);
+        const dialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+        if (dialog && typeof dialog.requestClose === "function") dialog.requestClose();
+        else setSheet(null);
         return;
       }
       if (routeRef.current.kind !== "tab") {
@@ -375,6 +377,7 @@ export function MobileApp() {
   ): Promise<boolean> => {
     if (!beginOperation()) return false;
     busyRef.current = "mutation";
+    cancelOperationRef.current = () => repo?.cancelNetworkOperations() ?? Promise.resolve();
     setBusyMessage("正在准备提交…");
     setBusy("mutation");
     try {
@@ -388,6 +391,7 @@ export function MobileApp() {
       showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
       return false;
     } finally {
+      cancelOperationRef.current = null;
       busyRef.current = null;
       setBusyMessage("正在提交到本地 Git…");
       setBusy(null);
@@ -400,11 +404,13 @@ export function MobileApp() {
     if (!beginOperation()) throw new MobileGitError("另一个操作正在进行，请稍后再试", "UNKNOWN");
     busyRef.current = "preview";
     setBusy("preview");
+    cancelOperationRef.current = () => repo.cancelNetworkOperations();
     try {
       return await repo.previewRemoteSkills(url);
     } catch (error) {
       throw friendlyGitError(error);
     } finally {
+      cancelOperationRef.current = null;
       busyRef.current = null;
       setBusy(null);
       endOperation();
@@ -522,6 +528,7 @@ export function MobileApp() {
     busyRef.current = "sync";
     setBusy("sync");
     setSyncing(true);
+    cancelOperationRef.current = () => repo.cancelNetworkOperations();
     try {
       const result = await repo.sync();
       setSnapshot(result.snapshot);
@@ -540,6 +547,7 @@ export function MobileApp() {
       }
       showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
+      cancelOperationRef.current = null;
       setSyncing(false);
       busyRef.current = null;
       setBusy(null);
@@ -780,6 +788,7 @@ export function MobileApp() {
         onPreview={previewRemote}
         onInstall={installRemote}
         onCancelPreview={cancelRemotePreview}
+        onCancelOperation={() => repo.cancelNetworkOperations()}
         onClose={() => setSheet(null)}
       />
       <MobileConfirmDialog

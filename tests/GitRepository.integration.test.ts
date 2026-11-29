@@ -501,6 +501,17 @@ describe("Android Git repository integration", () => {
     const namesAfterFailure = afterFailure.skills.map((skill) => skill.name);
     expect(namesAfterFailure).not.toContain("remote-alpha");
     expect(namesAfterFailure).not.toContain("remote-beta");
+
+    const alphaPreview = preview.skills.find((skill) => skill.name === "remote-alpha")!;
+    const retried = await repository.installRemoteSkills(preview, [
+      { relPath: alphaPreview.relPath, name: alphaPreview.name },
+    ]);
+    const retriedAlpha = retried.snapshot.skills.find(
+      (skill) => skill.name === "remote-alpha"
+    )!;
+    expect(retriedAlpha).toBeTruthy();
+    await repository.deleteSkill(retriedAlpha.id);
+
     const remoteTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
     expect(remoteTree).not.toContain("remote-alpha/");
     expect(remoteTree).not.toContain("remote-beta/");
