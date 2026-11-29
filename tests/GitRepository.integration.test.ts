@@ -502,6 +502,16 @@ describe("Android Git repository integration", () => {
       content: installedAlpha.content,
     });
 
+    await writeFile(pathJoin(communityWork, "unrelated.txt"), "unrelated upstream change\n");
+    runGit(["add", "-A"], communityWork);
+    runGit(["commit", "-m", "unrelated community change"], communityWork);
+    runGit(["push", "origin", "main"], communityWork);
+    const unrelatedCheck = await repository.checkRemoteUpdates();
+    expect(
+      unrelatedCheck.snapshot.skills.find((skill) => skill.id === installedAlpha.id)
+        ?.updateStatus
+    ).toBe("up_to_date");
+
     await writeFile(
       pathJoin(communityWork, "skills", "remote-alpha", "SKILL.md"),
       '---\nname: "remote-alpha"\ndescription: "updated upstream"\n---\n\n# Updated upstream\n'

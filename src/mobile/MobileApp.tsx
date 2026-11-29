@@ -384,7 +384,8 @@ export function MobileApp() {
       showNotice(result.notice || successMessage, result.notice ? "warning" : "success");
       return true;
     } catch (error) {
-      showNotice(messageFor(error), "error");
+      const friendly = friendlyGitError(error);
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
       return false;
     } finally {
       busyRef.current = null;
@@ -432,13 +433,16 @@ export function MobileApp() {
     busyRef.current = "check-updates";
     setBusy("check-updates");
     setCheckingUpdates(true);
+    cancelOperationRef.current = () => repo.cancelNetworkOperations();
     try {
       const result = await repo.checkRemoteUpdates();
       setSnapshot(result.snapshot);
       showNotice(result.notice || "更新检查完成", result.pushed ? "success" : "warning");
     } catch (error) {
-      showNotice(messageFor(error), "error");
+      const friendly = friendlyGitError(error);
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
+      cancelOperationRef.current = null;
       setCheckingUpdates(false);
       busyRef.current = null;
       setBusy(null);
@@ -457,7 +461,8 @@ export function MobileApp() {
       setSnapshot(result.snapshot);
       showNotice(result.notice || "基线检查完成", "success");
     } catch (error) {
-      showNotice(messageFor(error), "error");
+      const friendly = friendlyGitError(error);
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
@@ -478,7 +483,8 @@ export function MobileApp() {
       setSnapshot(result.snapshot);
       showNotice(result.notice || "基线检查完成", result.pushed ? "success" : "warning");
     } catch (error) {
-      showNotice(messageFor(error), "error");
+      const friendly = friendlyGitError(error);
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
@@ -500,7 +506,8 @@ export function MobileApp() {
       setSheet(null);
       showNotice(result.notice || "本地仓库已与远端一致", "success");
     } catch (error) {
-      showNotice(messageFor(error), "error");
+      const friendly = friendlyGitError(error);
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
@@ -521,15 +528,17 @@ export function MobileApp() {
       showNotice(result.notice || "仓库已同步", result.notice ? "warning" : "success");
     } catch (error) {
       const friendly = friendlyGitError(error);
-      setSnapshot((current) =>
-        current
-          ? {
-              ...current,
-              sync: { ...current.sync, phase: "unknown", message: friendly.message },
-            }
-          : current
-      );
-      showNotice(friendly.message, "error");
+      if (friendly.code !== "CANCELLED") {
+        setSnapshot((current) =>
+          current
+            ? {
+                ...current,
+                sync: { ...current.sync, phase: "unknown", message: friendly.message },
+              }
+            : current
+        );
+      }
+      showNotice(friendly.message, friendly.code === "CANCELLED" ? "warning" : "error");
     } finally {
       setSyncing(false);
       busyRef.current = null;

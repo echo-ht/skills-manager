@@ -1124,7 +1124,7 @@ export class AndroidGitRepository {
               entry.type === "blob" &&
               (rootPath
                 ? entry.path.startsWith(`${rootPath}/`)
-                : entry.path.split("/").length === 1)
+                : true)
           )
           .map((entry) => ({ path: entry.path, sha: entry.sha }))
       : await this.collectGithubFiles(source, revision, repositoryPath);
@@ -1385,25 +1385,41 @@ export class AndroidGitRepository {
         const head = await this.remoteBranchHead(group.source);
         for (const skill of group.skills) {
           const installedRevision = storedUpdates[skill.id]?.revision ?? skill.source.revision;
-          const status: SkillUpdateStatus =
-            installedRevision === null || installedRevision === undefined
-              ? "unknown"
-              : installedRevision === head.revision
-                ? "up_to_date"
-                : "update_available";
+          let status: SkillUpdateStatus;
+          if (installedRevision === null || installedRevision === undefined) {
+            status = "unknown";
+          } else if (installedRevision === head.revision) {
+            status = "up_to_date";
+          } else {
+            const unchanged = await this.skillMatchesRemote(
+              skill,
+              group.source,
+              head.revision
+            );
+            status = unchanged ? "up_to_date" : "update_available";
+          }
           if (status === "update_available") updateCount++;
           else if (status === "unknown") unknownCount++;
           this.setUpdates([
-            {
-              id: skill.id,
-              status,
-              resolvedUrl: group.source.remoteUrl,
-              remoteRevision: head.revision,
-            },
+            status === "up_to_date" && installedRevision !== head.revision
+              ? {
+                  id: skill.id,
+                  status,
+                  resolvedUrl: group.source.remoteUrl,
+                  revision: head.revision,
+                }
+              : {
+                  id: skill.id,
+                  status,
+                  resolvedUrl: group.source.remoteUrl,
+                  remoteRevision: head.revision,
+                },
           ]);
         }
       } catch (error) {
-        const message = friendlyGitError(error).message;
+        const friendly = friendlyGitError(error);
+        if (friendly.code === "CANCELLED") throw friendly;
+        const message = friendly.message;
         this.setUpdates(
           group.skills.map((skill) => ({
             id: skill.id,
@@ -1510,13 +1526,17 @@ export class AndroidGitRepository {
               updatedCount++;
             } catch (error) {
               await removeTree(stage).catch(() => undefined);
-              const message = friendlyGitError(error).message;
+              const friendly = friendlyGitError(error);
+              if (friendly.code === "CANCELLED") throw friendly;
+              const message = friendly.message;
               this.setUpdates([{ id: skill.id, status: "error", error: message }]);
               failures.push(`${skill.name}: ${message}`);
             }
           }
         } catch (error) {
-          const message = friendlyGitError(error).message;
+          const friendly = friendlyGitError(error);
+          if (friendly.code === "CANCELLED") throw friendly;
+          const message = friendly.message;
           this.setUpdates(
             group.skills.map((skill) => ({
               id: skill.id,
@@ -1678,13 +1698,17 @@ export class AndroidGitRepository {
                   },
             ]);
           } catch (error) {
-            const message = friendlyGitError(error).message;
+            const friendly = friendlyGitError(error);
+            if (friendly.code === "CANCELLED") throw friendly;
+            const message = friendly.message;
             this.setUpdates([{ id: skill.id, status: "error", error: message }]);
             failures.push(`${skill.name}: ${message}`);
           }
         }
       } catch (error) {
-        const message = friendlyGitError(error).message;
+        const friendly = friendlyGitError(error);
+        if (friendly.code === "CANCELLED") throw friendly;
+        const message = friendly.message;
         this.setUpdates(
           group.skills.map((skill) => ({
             id: skill.id,
