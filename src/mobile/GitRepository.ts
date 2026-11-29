@@ -1384,37 +1384,45 @@ export class AndroidGitRepository {
       try {
         const head = await this.remoteBranchHead(group.source);
         for (const skill of group.skills) {
-          const installedRevision = storedUpdates[skill.id]?.revision ?? skill.source.revision;
-          let status: SkillUpdateStatus;
-          if (installedRevision === null || installedRevision === undefined) {
-            status = "unknown";
-          } else if (installedRevision === head.revision) {
-            status = "up_to_date";
-          } else {
-            const unchanged = await this.skillMatchesRemote(
-              skill,
-              group.source,
-              head.revision
-            );
-            status = unchanged ? "up_to_date" : "update_available";
+          try {
+            const installedRevision =
+              storedUpdates[skill.id]?.revision ?? skill.source.revision;
+            let status: SkillUpdateStatus;
+            if (installedRevision === null || installedRevision === undefined) {
+              status = "unknown";
+            } else if (installedRevision === head.revision) {
+              status = "up_to_date";
+            } else {
+              const unchanged = await this.skillMatchesRemote(
+                skill,
+                group.source,
+                head.revision
+              );
+              status = unchanged ? "up_to_date" : "update_available";
+            }
+            if (status === "update_available") updateCount++;
+            else if (status === "unknown") unknownCount++;
+            this.setUpdates([
+              status === "up_to_date" && installedRevision !== head.revision
+                ? {
+                    id: skill.id,
+                    status,
+                    resolvedUrl: group.source.remoteUrl,
+                    revision: head.revision,
+                  }
+                : {
+                    id: skill.id,
+                    status,
+                    resolvedUrl: group.source.remoteUrl,
+                    remoteRevision: head.revision,
+                  },
+            ]);
+          } catch (error) {
+            const friendly = friendlyGitError(error);
+            if (friendly.code === "CANCELLED") throw friendly;
+            this.setUpdates([{ id: skill.id, status: "error", error: friendly.message }]);
+            failures.push(`${skill.name}: ${friendly.message}`);
           }
-          if (status === "update_available") updateCount++;
-          else if (status === "unknown") unknownCount++;
-          this.setUpdates([
-            status === "up_to_date" && installedRevision !== head.revision
-              ? {
-                  id: skill.id,
-                  status,
-                  resolvedUrl: group.source.remoteUrl,
-                  revision: head.revision,
-                }
-              : {
-                  id: skill.id,
-                  status,
-                  resolvedUrl: group.source.remoteUrl,
-                  remoteRevision: head.revision,
-                },
-          ]);
         }
       } catch (error) {
         const friendly = friendlyGitError(error);
@@ -1639,7 +1647,8 @@ export class AndroidGitRepository {
       (skill) =>
         skill.updateStatus === "unknown" &&
         skill.source.type === "git" &&
-        skill.source.ref
+        skill.source.ref &&
+        !skill.source.revision
     );
     if (candidates.length === 0) {
       return {

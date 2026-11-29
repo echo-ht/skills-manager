@@ -412,7 +412,8 @@ export function SkillsScreen({
     (skill) =>
       skill.updateStatus === "unknown" &&
       skill.source.type === "git" &&
-      Boolean(skill.source.ref)
+      Boolean(skill.source.ref) &&
+      !skill.source.revision
   ).length;
 
   return (
@@ -611,7 +612,9 @@ export function SkillDetail({
                       : skill.updateStatus === "up_to_date"
                         ? "已是最新"
                         : skill.updateStatus === "unknown"
-                          ? "缺少上游基线"
+                          ? skill.source.revision
+                            ? "本地已修改"
+                            : "缺少上游基线"
                           : "待检查"}
               </span>
             ) : null}
@@ -633,7 +636,10 @@ export function SkillDetail({
               <RefreshCw size={18} />
               用上游版本更新
             </button>
-          ) : skill.updateStatus === "unknown" && skill.source.type === "git" && skill.source.ref ? (
+          ) : skill.updateStatus === "unknown" &&
+            skill.source.type === "git" &&
+            skill.source.ref &&
+            !skill.source.revision ? (
             <button
               className="mobile-button mobile-button-outlined mobile-detail-update"
               type="button"

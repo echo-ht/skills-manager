@@ -88,6 +88,7 @@ function initialSnapshot(): RepoSnapshot {
     skill("skill-git", "git-recovery", "诊断未提交改动、分叉与意外 reset", ["git", "recovery"], []),
   ];
   skills[skills.length - 1].updateStatus = "unknown";
+  skills[skills.length - 1].source.revision = null;
   return {
     ...demoConnection,
     skills,
