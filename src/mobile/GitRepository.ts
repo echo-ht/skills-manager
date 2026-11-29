@@ -1,7 +1,4 @@
-import { Buffer } from "buffer";
 import { Capacitor, CapacitorHttp, registerPlugin } from "@capacitor/core";
-import * as git from "isomorphic-git";
-import type { GitHttpRequest, GitHttpResponse, HttpClient } from "isomorphic-git";
 import LightningFS from "@isomorphic-git/lightning-fs";
 import {
   MOBILE_SCHEMA_VERSION,
@@ -34,7 +31,6 @@ import {
   type SkillDraft,
   type SkillMetaFile,
   type SkillUpdateStatus,
-  type SyncPhase,
   type SyncSummary,
 } from "./model";
 
@@ -58,15 +54,6 @@ interface StoredUpdateState {
   remoteRevision: string | null;
 }
 
-interface GithubContentEntry {
-  name: string;
-  path: string;
-  type: "file" | "dir" | "symlink" | "submodule";
-  sha: string;
-  size?: number;
-  mode?: string;
-}
-
 interface GithubTreeEntry {
   path: string;
   type: "blob" | "tree" | "commit";
@@ -79,13 +66,54 @@ interface GithubTreeResponse {
   truncated?: boolean;
 }
 
+interface RemoteTreeEntry {
+  path: string;
+  type: "blob" | "commit";
+  sha: string;
+  mode: string;
+}
+
+interface RemoteRepositoryState {
+  branch: string;
+  head: string;
+  treeSha: string;
+  entries: RemoteTreeEntry[];
+  commits: GitCommitSummary[];
+  fetchedAt: number;
+}
+
+interface LocalFileState {
+  path: string;
+  absolutePath: string;
+  sha: string;
+  mode: string;
+}
+
+interface LocalChanges {
+  uploads: LocalFileState[];
+  deletions: string[];
+}
+
 const fs = new LightningFS(FS_NAME);
 const pfs: LightningPromiseFs = fs.promises;
 
-// isomorphic-git's transitive hash dependencies expect Node's Buffer global
-// even though Vite otherwise treats "buffer" as a browser-incompatible builtin.
-const runtime = globalThis as typeof globalThis & { Buffer?: typeof Buffer };
-runtime.Buffer ??= Buffer;
+interface MobileHttpRequest {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: AsyncIterableIterator<Uint8Array>;
+  fetchOptions?: { timeoutMs?: number };
+  onProgress?: (event: { phase: string; loaded: number; total: number }) => void;
+}
+
+interface MobileHttpResponse {
+  url: string;
+  method?: string;
+  headers: Record<string, string>;
+  body: AsyncIterableIterator<Uint8Array>;
+  statusCode: number;
+  statusMessage: string;
+}
 
 interface NativeGitHttpPlugin {
   request(options: {
@@ -194,6 +222,22 @@ async function walkFiles(root: string, maxDepth = 7): Promise<string[]> {
   return output;
 }
 
+async function walkAllFiles(root: string): Promise<string[]> {
+  if (!(await exists(root))) return [];
+  const output: string[] = [];
+  async function visit(path: string) {
+    for (const entry of await pfs.readdir(path)) {
+      if (entry === ".git") continue;
+      const child = join(path, entry);
+      const stat = await pfs.lstat(child);
+      if (stat.isDirectory()) await visit(child);
+      else if (stat.isFile() || stat.isSymbolicLink()) output.push(child);
+    }
+  }
+  await visit(root);
+  return output;
+}
+
 async function gitBlobSha(bytes: Uint8Array): Promise<string> {
   const header = new TextEncoder().encode(`blob ${bytes.length}\0`);
   const payload = new Uint8Array(header.length + bytes.length);
@@ -204,11 +248,14 @@ async function gitBlobSha(bytes: Uint8Array): Promise<string> {
 }
 
 async function worktreeBlobSha(path: string): Promise<string> {
+  return gitBlobSha(await worktreeFileBytes(path));
+}
+
+async function worktreeFileBytes(path: string): Promise<Uint8Array> {
   const stat = await pfs.lstat(path);
-  const bytes = stat.isSymbolicLink()
+  return stat.isSymbolicLink()
     ? new TextEncoder().encode(await pfs.readlink(path))
     : await pfs.readFile(path);
-  return gitBlobSha(bytes);
 }
 
 async function cleanupRemotePreviews(): Promise<void> {
@@ -231,6 +278,54 @@ function safeRepoRelativePath(path: string): string {
 
 function isIgnoredRemotePath(path: string): boolean {
   return path.split("/").some((part) => IGNORED_REMOTE_SEGMENTS.has(part));
+}
+
+async function ensurePackageEntry(
+  root: string,
+  name: string,
+  source: ParsedInstallSource
+): Promise<void> {
+  if (
+    (await exists(join(root, "SKILL.md"))) ||
+    (await exists(join(root, "skill.md")))
+  ) {
+    return;
+  }
+
+  const childSkills: Array<{ name: string; path: string }> = [];
+  for (const file of await walkAllFiles(root)) {
+    if (!/(?:^|\/)(?:SKILL|skill)\.md$/i.test(file)) continue;
+    const relative = file.slice(root.length + 1);
+    const childDir = dirname(relative);
+    if (!childDir || childDir === ".") continue;
+    const markdown = await readText(file);
+    const parsed = parseSkillMarkdown(markdown);
+    childSkills.push({
+      name: parsed.name || childDir.split("/").filter(Boolean).pop() || childDir,
+      path: childDir,
+    });
+  }
+  if (childSkills.length === 0) {
+    throw new MobileGitError("这个 GitHub 仓库中没有找到可安装的 Skill", "INVALID_REPO");
+  }
+
+  const body = [
+    `# ${name}`,
+    "",
+    `这个技能包来自 GitHub：\`${source.owner}/${source.repo}\`。`,
+    "",
+    "## 包含的 Skills",
+    "",
+    ...childSkills.map((skill) => `- [${skill.name}](${skill.path}/SKILL.md)`),
+  ].join("\n");
+  await writeText(
+    join(root, "SKILL.md"),
+    renderSkillMarkdown(
+      name,
+      `GitHub 技能包 ${source.owner}/${source.repo}`,
+      body
+    )
+  );
 }
 
 async function readJsonDirectory<T>(path: string): Promise<T[]> {
@@ -264,7 +359,7 @@ function base64ToBytes(value: string): Uint8Array {
 
 async function collectBody(body?: AsyncIterableIterator<Uint8Array>): Promise<Uint8Array> {
   if (!body) return new Uint8Array();
-  // ponytail: the Capacitor bridge buffers each Git request. Move to a
+  // ponytail: the Capacitor bridge buffers each HTTP request. Move to a
   // streaming native HTTP plugin if repositories regularly exceed ~100 MB.
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -287,8 +382,8 @@ function oneChunk(body?: Uint8Array): AsyncIterableIterator<Uint8Array> {
   })();
 }
 
-const nativeGitHttp: HttpClient = {
-  async request(request: GitHttpRequest): Promise<GitHttpResponse> {
+const nativeGitHttp = {
+  async request(request: MobileHttpRequest): Promise<MobileHttpResponse> {
     try {
       const requestBody = await collectBody(request.body);
       if (isNativeAndroid()) {
@@ -352,22 +447,13 @@ const nativeGitHttp: HttpClient = {
   },
 };
 
-function remoteRef(branch: string): string {
-  return `refs/remotes/origin/${branch}`;
-}
-
-function phaseFor(localHead: string | null, remoteHead: string | null): SyncPhase {
-  if (!localHead && !remoteHead) return "current";
-  if (localHead === remoteHead) return "current";
-  return "unknown";
-}
-
 export class AndroidGitRepository {
   readonly connection: RepoConnection;
   readonly dir: string;
   readonly repoKey: string;
   private readonly token: string;
   private networkCancelled = false;
+  private remoteState: RemoteRepositoryState | null = null;
   private readonly remotePreviewSessions = new Map<
     string,
     {
@@ -480,146 +566,239 @@ export class AndroidGitRepository {
     if (!token.trim()) throw new MobileGitError("请输入 GitHub Personal Access Token", "AUTH");
     const repo = new AndroidGitRepository(connection, token.trim());
     await mkdirp(REPO_ROOT);
+    await mkdirp(CACHE_ROOT);
     await cleanupRemotePreviews();
-
-    if (await exists(join(repo.dir, ".git"))) {
-      onProgress?.("正在连接本地仓库…");
-      let usable = false;
-      try {
-        const head = await git.resolveRef({ fs, dir: repo.dir, ref: "HEAD" });
-        await git.readCommit({ fs, dir: repo.dir, oid: head });
-        usable = true;
-      } catch {
-        // A process can die while cloning, leaving a .git directory without a
-        // readable HEAD commit. Replace that partial clone instead of opening
-        // a repository whose reads and writes will fail.
-      }
-      if (usable) {
-        try {
-          const info = await git.getRemoteInfo({
-            http: nativeGitHttp,
-            url: connection.remoteUrl,
-            onAuth: () => ({ username: "x-access-token", password: repo.token }),
-          });
-          const branch = info.HEAD?.replace("refs/heads/", "") || connection.branch;
-          repo.connection.branch = branch;
-        } catch {
-          // The local clone is complete and usable without a network round-trip.
-          // Sync will surface the connection problem while the user can still
-          // read and edit the on-device repository.
-        }
-        return repo;
-      }
-      await removeTree(repo.dir);
-    }
-
-    onProgress?.("正在读取远端仓库…");
+    repo.remoteState = await repo.loadPersistedRemoteState();
+    const savedState = repo.remoteState;
+    onProgress?.("正在读取 GitHub 仓库…");
     try {
-      const info = await git.getRemoteInfo({
-        http: nativeGitHttp,
-        url: connection.remoteUrl,
-        onAuth: () => ({ username: "x-access-token", password: repo.token }),
-      });
-      const branch = info.HEAD?.replace("refs/heads/", "") || connection.branch;
-      repo.connection.branch = branch;
-      onProgress?.("正在克隆到手机本地…");
-      await git.clone({
-        fs,
-        http: nativeGitHttp,
-        dir: repo.dir,
-        url: connection.remoteUrl,
-        ref: branch,
-        singleBranch: true,
-        onAuth: () => ({ username: "x-access-token", password: repo.token }),
-        onProgress: (event) =>
-          onProgress?.(
-            event.total
-              ? `正在克隆 ${Math.min(99, Math.round((event.loaded / event.total) * 100))}%`
-              : "正在克隆到手机本地…"
-          ),
-      });
+      const info = await repo.githubApi<{ default_branch?: string }>(
+        `/repos/${encodeURIComponent(repo.connection.owner)}/${encodeURIComponent(repo.connection.repo)}`
+      );
+      let current: RemoteRepositoryState;
+      try {
+        current = await repo.fetchRemoteState();
+      } catch (error) {
+        if (
+          repo.connection.branch === "main" &&
+          info.default_branch &&
+          info.default_branch !== "main"
+        ) {
+          repo.connection.branch = info.default_branch;
+          current = await repo.fetchRemoteState();
+        } else {
+          throw error;
+        }
+      }
+
+      if (!savedState || !(await exists(repo.dir))) {
+        await repo.hydrateRemoteState(current, onProgress);
+      } else {
+        const changes = await repo.collectLocalChanges(savedState.entries);
+        if (changes.uploads.length === 0 && changes.deletions.length === 0) {
+          if (current.head !== savedState.head || current.treeSha !== savedState.treeSha) {
+            await repo.hydrateRemoteState(current, onProgress);
+          } else {
+            await repo.saveRemoteState(current);
+          }
+        }
+      }
       return repo;
     } catch (error) {
-      await removeTree(repo.dir).catch(() => undefined);
-      throw friendlyGitError(error);
+      const friendly = friendlyGitError(error);
+      if (savedState && friendly.code !== "AUTH" && (await exists(repo.dir))) {
+        repo.remoteState = savedState;
+        return repo;
+      }
+      throw friendly;
     }
   }
 
-  private auth() {
-    return { username: "x-access-token", password: this.token };
+  private remoteStatePath(): string {
+    return join(CACHE_ROOT, `remote-state-${this.repoKey}.json`);
   }
 
-  private async remoteHead(): Promise<string | null> {
+  private async loadPersistedRemoteState(): Promise<RemoteRepositoryState | null> {
     try {
-      return await git.resolveRef({
-        fs,
-        dir: this.dir,
-        ref: remoteRef(this.connection.branch),
-      });
+      const path = this.remoteStatePath();
+      if (!(await exists(path))) return null;
+      return JSON.parse(await readText(path)) as RemoteRepositoryState;
     } catch {
       return null;
     }
   }
 
-  private async localHead(): Promise<string | null> {
+  private async saveRemoteState(state: RemoteRepositoryState): Promise<void> {
+    this.remoteState = state;
+    await writeText(this.remoteStatePath(), formatJson(state));
+  }
+
+  private repositoryApiBase(): string {
+    return `/repos/${encodeURIComponent(this.connection.owner)}/${encodeURIComponent(this.connection.repo)}`;
+  }
+
+  private async fetchRemoteState(): Promise<RemoteRepositoryState> {
+    this.ensureNetworkOperationActive();
+    const base = this.repositoryApiBase();
+    const ref = await this.githubApi<{ object: { sha: string } }>(
+      `${base}/git/ref/${encodeURIComponent(`heads/${this.connection.branch}`)}`
+    );
+    const commit = await this.githubApi<{ tree: { sha: string } }>(
+      `${base}/git/commits/${ref.object.sha}`
+    );
+    const tree = await this.githubApi<GithubTreeResponse>(
+      `${base}/git/trees/${commit.tree.sha}?recursive=1`
+    );
+    if (tree.truncated) {
+      throw new MobileGitError("仓库文件超过 GitHub Tree API 的完整列表上限", "INVALID_REPO");
+    }
+    const commits = await this.githubApi<
+      Array<{
+        sha: string;
+        commit: { message: string; author: { name: string; date: string } };
+      }>
+    >(`${base}/commits?sha=${encodeURIComponent(this.connection.branch)}&per_page=6`);
+    return {
+      branch: this.connection.branch,
+      head: ref.object.sha,
+      treeSha: commit.tree.sha,
+      entries: tree.tree
+        .filter(
+          (
+            entry
+          ): entry is GithubTreeEntry & {
+            type: "blob" | "commit";
+            mode: string;
+          } =>
+            (entry.type === "blob" || entry.type === "commit") && Boolean(entry.mode)
+        )
+        .map((entry) => ({
+          path: entry.path,
+          type: entry.type,
+          sha: entry.sha,
+          mode: entry.mode,
+        })),
+      commits: commits.map((entry) => ({
+        oid: entry.sha,
+        shortOid: entry.sha.slice(0, 7),
+        message: entry.commit.message.trim() || "未命名提交",
+        author: entry.commit.author.name,
+        timestamp: Date.parse(entry.commit.author.date),
+      })),
+      fetchedAt: Date.now(),
+    };
+  }
+
+  private async hydrateRemoteState(
+    state: RemoteRepositoryState,
+    onProgress?: (message: string) => void
+  ): Promise<void> {
+    const stage = join(CACHE_ROOT, `hydrate-${newId()}`);
+    await removeTree(stage);
+    await mkdirp(stage);
+    const blobs = state.entries.filter((entry) => entry.type === "blob");
     try {
-      return await git.resolveRef({
-        fs,
-        dir: this.dir,
-        ref: this.connection.branch,
-      });
-    } catch {
-      return null;
+      for (let index = 0; index < blobs.length; index += 4) {
+        this.ensureNetworkOperationActive();
+        const batch = blobs.slice(index, index + 4);
+        const downloaded = await Promise.all(
+          batch.map(async (entry) => ({
+            entry,
+            bytes: await this.readGithubBlob(entry.sha),
+          }))
+        );
+        for (const { entry, bytes } of downloaded) {
+          const output = join(stage, safeRepoRelativePath(entry.path));
+          await mkdirp(dirname(output));
+          if (entry.mode === "120000") {
+            await pfs.symlink(new TextDecoder().decode(bytes), output);
+          } else {
+            await pfs.writeFile(output, bytes);
+            if (entry.mode === "100755") await pfs.chmod(output, 0o755);
+          }
+        }
+        onProgress?.(
+          `正在同步仓库文件 ${Math.min(blobs.length, index + batch.length)}/${blobs.length}`
+        );
+      }
+      await removeTree(this.dir);
+      await pfs.rename(stage, this.dir);
+      await this.saveRemoteState(state);
+    } catch (error) {
+      await removeTree(stage).catch(() => undefined);
+      throw error;
     }
   }
 
-  private async statusMatrix() {
-    return git.statusMatrix({ fs, dir: this.dir });
+  private async readGithubBlob(sha: string): Promise<Uint8Array> {
+    const blob = await this.githubApi<{ content: string; encoding: string }>(
+      `${this.repositoryApiBase()}/git/blobs/${sha}`
+    );
+    if (blob.encoding !== "base64") {
+      throw new MobileGitError("GitHub 返回了不支持的 Blob 编码", "NETWORK");
+    }
+    return base64ToBytes(blob.content);
+  }
+
+  private async localFileStates(): Promise<LocalFileState[]> {
+    const files = await walkAllFiles(this.dir);
+    return Promise.all(
+      files.map(async (file) => {
+        const stat = await pfs.lstat(file);
+        return {
+          path: file.slice(this.dir.length + 1),
+          absolutePath: file,
+          sha: await worktreeBlobSha(file),
+          mode: stat.isSymbolicLink()
+            ? "120000"
+            : stat.mode & 0o111
+              ? "100755"
+              : "100644",
+        };
+      })
+    );
+  }
+
+  private async collectLocalChanges(
+    baseEntries: RemoteTreeEntry[]
+  ): Promise<LocalChanges> {
+    const local = new Map((await this.localFileStates()).map((entry) => [entry.path, entry]));
+    const base = new Map(
+      baseEntries
+        .filter((entry) => entry.type === "blob")
+        .map((entry) => [entry.path, entry])
+    );
+    const uploads: LocalFileState[] = [];
+    for (const [path, entry] of local) {
+      const remote = base.get(path);
+      if (!remote || remote.sha !== entry.sha || remote.mode !== entry.mode) {
+        uploads.push(entry);
+      }
+    }
+    const deletions = [...base.keys()].filter((path) => !local.has(path));
+    return { uploads, deletions };
   }
 
   private async syncSummary(): Promise<SyncSummary> {
-    const [localHead, remoteHead, matrix] = await Promise.all([
-      this.localHead(),
-      this.remoteHead(),
-      this.statusMatrix(),
-    ]);
-    const pendingChanges = matrix.filter(
-      ([, head, workdir, stage]) => head !== workdir || head !== stage
-    ).length;
-    let phase = phaseFor(localHead, remoteHead);
-    if (pendingChanges > 0) phase = "dirty";
-    else if (phase === "unknown" && localHead && remoteHead) {
-      try {
-        const localIsAncestor = await git.isDescendent({
-          fs,
-          dir: this.dir,
-          oid: remoteHead,
-          ancestor: localHead,
-        });
-        const remoteIsAncestor = await git.isDescendent({
-          fs,
-          dir: this.dir,
-          oid: localHead,
-          ancestor: remoteHead,
-        });
-        phase = localIsAncestor ? "behind" : remoteIsAncestor ? "ahead" : "diverged";
-      } catch {
-        phase = "diverged";
-      }
+    const state = this.remoteState;
+    let pendingChanges = 0;
+    if (state && (await exists(this.dir))) {
+      const changes = await this.collectLocalChanges(state.entries);
+      pendingChanges = changes.uploads.length + changes.deletions.length;
     }
-    const lastSynced = Number(localStorage.getItem(`skills-manager.mobile.sync.${this.repoKey}`)) || null;
+    const head = state?.head ?? null;
+    const lastSynced =
+      Number(localStorage.getItem(`skills-manager.mobile.sync.${this.repoKey}`)) || null;
     return {
-      phase,
-      localHead,
-      remoteHead,
+      phase: pendingChanges > 0 ? "dirty" : head ? "current" : "unknown",
+      localHead: head,
+      remoteHead: head,
       pendingChanges,
       lastSyncedAt: lastSynced,
       message:
-        phase === "diverged"
-          ? "本地提交与远端提交已分叉"
-          : phase === "dirty"
-            ? "存在尚未提交的本地改动"
-            : null,
+        pendingChanges > 0
+          ? "存在等待通过 GitHub API 提交的本地改动"
+          : null,
     };
   }
 
@@ -781,18 +960,7 @@ export class AndroidGitRepository {
   }
 
   private async loadCommits(): Promise<GitCommitSummary[]> {
-    try {
-      const commits = await git.log({ fs, dir: this.dir, depth: 6 });
-      return commits.map(({ oid, commit }) => ({
-        oid,
-        shortOid: oid.slice(0, 7),
-        message: commit.message.trim() || "未命名提交",
-        author: commit.author.name,
-        timestamp: commit.author.timestamp * 1000,
-      }));
-    } catch {
-      return [];
-    }
+    return this.remoteState?.commits ?? [];
   }
 
   async snapshot(): Promise<RepoSnapshot> {
@@ -815,205 +983,20 @@ export class AndroidGitRepository {
     }
   }
 
-  private async fetchRemote(): Promise<string | null> {
-    try {
-      this.ensureNetworkOperationActive();
-      await git.fetch({
-        fs,
-        http: nativeGitHttp,
-        dir: this.dir,
-        remote: "origin",
-        ref: this.connection.branch,
-        singleBranch: true,
-        onAuth: () => this.auth(),
-      });
-      this.ensureNetworkOperationActive();
-      return await this.remoteHead();
-    } catch (error) {
-      throw friendlyGitError(error);
-    }
-  }
-
-  private async fastForwardIfPossible(): Promise<
-    "up-to-date" | "updated" | "ahead" | "diverged" | "dirty"
-  > {
-    const [localHead, matrix] = await Promise.all([
-      this.localHead(),
-      this.statusMatrix(),
-    ]);
-    if (matrix.some(([, head, workdir, stage]) => head !== workdir || head !== stage)) {
-      return "dirty";
-    }
-    await this.fetchRemote();
-    this.ensureNetworkOperationActive();
-    const remoteHead = await this.remoteHead();
-    if (!localHead || !remoteHead || localHead === remoteHead) return "up-to-date";
-    const remoteContainsLocal = await git.isDescendent({
-      fs,
-      dir: this.dir,
-      oid: remoteHead,
-      ancestor: localHead,
-    });
-    if (remoteContainsLocal) {
-      this.ensureNetworkOperationActive();
-      await git.pull({
-        fs,
-        http: nativeGitHttp,
-        dir: this.dir,
-        ref: this.connection.branch,
-        singleBranch: true,
-        fastForwardOnly: true,
-        author: APP_AUTHOR,
-        onAuth: () => this.auth(),
-      });
-      this.ensureNetworkOperationActive();
-      return "updated";
-    }
-    const localContainsRemote = await git.isDescendent({
-      fs,
-      dir: this.dir,
-      oid: localHead,
-      ancestor: remoteHead,
-    });
-    return localContainsRemote ? "ahead" : "diverged";
-  }
-
-  private async stageAll(): Promise<number> {
-    const matrix = await this.statusMatrix();
-    let changed = 0;
-    for (const [filepath, head, workdir, stage] of matrix) {
-      if (head === workdir && head === stage) continue;
-      if (workdir === 0) await git.remove({ fs, dir: this.dir, filepath });
-      else await git.add({ fs, dir: this.dir, filepath });
-      changed++;
-    }
-    return changed;
-  }
-
   async checkpoint(message = "mobile: checkpoint local changes"): Promise<MutationResult> {
-    await this.commitWorktree(message);
-    return this.pushLocalCommit();
-  }
-
-  private async commitWorktree(message: string): Promise<boolean> {
-    const changed = await this.stageAll();
-    if (changed === 0) return false;
-    await git.commit({
-      fs,
-      dir: this.dir,
-      message,
-      author: APP_AUTHOR,
-    });
-    return true;
-  }
-
-  private async mergeRemoteSafely(): Promise<void> {
-    const [localHead, remoteHead, matrix] = await Promise.all([
-      this.localHead(),
-      this.remoteHead(),
-      this.statusMatrix(),
-    ]);
-    if (!localHead || !remoteHead || localHead === remoteHead) return;
-    if (matrix.some(([, head, workdir, stage]) => head !== workdir || head !== stage)) {
-      throw new MobileGitError("本地还有未提交改动，已停止自动合并", "CONFLICT");
-    }
-    try {
-      await git.merge({
-        fs,
-        dir: this.dir,
-        ours: this.connection.branch,
-        theirs: remoteRef(this.connection.branch),
-        fastForward: true,
-        abortOnConflict: true,
-        message: "mobile: merge remote changes",
-        author: APP_AUTHOR,
-      });
-    } catch (error) {
-      throw friendlyGitError(error);
-    }
-  }
-
-  private async pushLocalCommit(onProgress?: (message: string) => void): Promise<MutationResult> {
-    let pushed = true;
-    let notice: string | null = null;
-    try {
-      onProgress?.("正在检查主仓库远端…");
-      const remoteAfterFetch = await this.fetchRemote();
-      this.ensureNetworkOperationActive();
-      const localHead = await this.localHead();
-      if (remoteAfterFetch && localHead !== remoteAfterFetch) {
-        await this.mergeRemoteSafely();
-      }
-      this.ensureNetworkOperationActive();
-      onProgress?.("正在推送主仓库…");
-      await git.push({
-        fs,
-        http: nativeGitHttp,
-        dir: this.dir,
-        remote: "origin",
-        ref: this.connection.branch,
-        remoteRef: this.connection.branch,
-        onAuth: () => this.auth(),
-      });
-      this.markSynced();
-    } catch (error) {
-      const friendly = friendlyGitError(error);
-      if (friendly.code === "CONFLICT") {
-        notice = "已保存到本地 Git，但远端有新提交且无法安全自动合并。改动没有丢失。";
-      } else if (friendly.code === "CANCELLED") {
-        notice = "已提交到本地 Git；推送已取消，稍后点击“立即同步”即可继续推送。";
-      } else if (friendly.code === "NETWORK") {
-        notice = "已提交到本地 Git；当前无法连接 GitHub，恢复网络后点“立即同步”即可推送。";
-      } else {
-        notice = `已提交到本地 Git；推送失败：${friendly.message}`;
-      }
-      pushed = false;
-    }
-    return { snapshot: await this.snapshot(), pushed, notice };
+    this.beginNetworkOperation();
+    return this.commitLocalChanges(message);
   }
 
   async sync(): Promise<MutationResult> {
     this.beginNetworkOperation();
-    const result = await this.fastForwardIfPossible();
-    this.ensureNetworkOperationActive();
-    if (result === "dirty") return this.checkpoint("mobile: commit interrupted local changes");
-    if (result === "diverged") {
-      throw new MobileGitError(
-        "本地与远端已有分叉改动。为避免覆盖任何一方，应用没有自动改写；请先在有冲突处理能力的桌面端合并。",
-        "CONFLICT"
-      );
-    }
-    const sync = await this.syncSummary();
-    if (sync.phase === "ahead") {
-      return this.pushLocalCommit();
-    }
-    this.markSynced();
-    return { snapshot: await this.snapshot(), pushed: true, notice: null };
+    return this.commitLocalChanges("mobile: sync local changes");
   }
 
   async forceSyncRemote(): Promise<MutationResult> {
     this.beginNetworkOperation();
-    const remoteHead = await this.fetchRemote();
-    if (!remoteHead) {
-      throw new MobileGitError("远端分支没有可同步的提交", "INVALID_REPO");
-    }
-    this.ensureNetworkOperationActive();
-    await git.writeRef({
-      fs,
-      dir: this.dir,
-      ref: `refs/heads/${this.connection.branch}`,
-      value: remoteHead,
-      force: true,
-    });
-    for (const entry of await pfs.readdir(this.dir)) {
-      if (entry !== ".git") await removeTree(join(this.dir, entry));
-    }
-    await git.checkout({
-      fs,
-      dir: this.dir,
-      ref: this.connection.branch,
-      force: true,
-    });
+    const current = await this.fetchRemoteState();
+    await this.hydrateRemoteState(current);
     localStorage.removeItem(this.updateStateKey());
     this.markSynced();
     return {
@@ -1029,12 +1012,207 @@ export class AndroidGitRepository {
     onProgress?: (message: string) => void
   ): Promise<MutationResult> {
     this.beginNetworkOperation();
-    await this.commitWorktree("mobile: checkpoint interrupted local changes");
     await action();
-    onProgress?.("正在写入本地 Git…");
-    const changed = await this.commitWorktree(message);
-    if (!changed) return { snapshot: await this.snapshot(), pushed: true, notice: null };
-    return this.pushLocalCommit(onProgress);
+    onProgress?.("正在通过 GitHub API 提交…");
+    return this.commitLocalChanges(message, onProgress);
+  }
+
+  private async commitLocalChanges(
+    message: string,
+    onProgress?: (message: string) => void
+  ): Promise<MutationResult> {
+    const baseState = this.remoteState;
+    if (!baseState) {
+      throw new MobileGitError("GitHub 仓库状态尚未加载，请重新连接", "INVALID_REPO");
+    }
+
+    try {
+      const current = await this.fetchRemoteState();
+      const localChanges = await this.collectLocalChanges(baseState.entries);
+      const baseMap = new Map(baseState.entries.map((entry) => [entry.path, entry]));
+      const currentMap = new Map(current.entries.map((entry) => [entry.path, entry]));
+      const uploads: LocalFileState[] = [];
+      const deletions: string[] = [];
+
+      for (const upload of localChanges.uploads) {
+        const base = baseMap.get(upload.path);
+        const remote = currentMap.get(upload.path);
+        if (remote?.sha === upload.sha && remote.mode === upload.mode) continue;
+        if (
+          base &&
+          remote &&
+          (base.sha !== remote.sha || base.mode !== remote.mode) &&
+          (remote.sha !== upload.sha || remote.mode !== upload.mode)
+        ) {
+          throw new MobileGitError(
+            `远端也修改了 ${upload.path}，为避免覆盖已停止提交`,
+            "CONFLICT"
+          );
+        }
+        uploads.push(upload);
+      }
+
+      for (const path of localChanges.deletions) {
+        const base = baseMap.get(path);
+        const remote = currentMap.get(path);
+        if (!remote) continue;
+        if (
+          base &&
+          (base.sha !== remote.sha || base.mode !== remote.mode)
+        ) {
+          throw new MobileGitError(
+            `远端修改了待删除文件 ${path}，为避免覆盖已停止提交`,
+            "CONFLICT"
+          );
+        }
+        deletions.push(path);
+      }
+
+      if (uploads.length === 0 && deletions.length === 0) {
+        if (current.head !== baseState.head || current.treeSha !== baseState.treeSha) {
+          await this.hydrateRemoteState(current);
+        } else {
+          await this.saveRemoteState(current);
+        }
+        this.markSynced();
+        return { snapshot: await this.snapshot(), pushed: true, notice: null };
+      }
+
+      onProgress?.(`正在上传 ${uploads.length} 个变更文件…`);
+      const blobs = [];
+      for (let index = 0; index < uploads.length; index += 4) {
+        this.ensureNetworkOperationActive();
+        const batch = uploads.slice(index, index + 4);
+        const created = await Promise.all(
+          batch.map(async (entry) => ({
+            entry,
+            sha: await this.createGithubBlob(
+              await worktreeFileBytes(entry.absolutePath)
+            ),
+          }))
+        );
+        blobs.push(...created);
+      }
+
+      onProgress?.("正在创建远程 Tree…");
+      const tree = await this.githubApi<{ sha: string }>(
+        `${this.repositoryApiBase()}/git/trees`,
+        {
+          method: "POST",
+          body: {
+            base_tree: current.treeSha,
+            tree: [
+              ...blobs.map(({ entry, sha }) => ({
+                path: entry.path,
+                mode: entry.mode,
+                type: "blob",
+                sha,
+              })),
+              ...deletions.map((path) => ({
+                path,
+                mode: currentMap.get(path)?.mode || "100644",
+                type: "blob",
+                sha: null,
+              })),
+            ],
+          },
+        }
+      );
+      const commit = await this.githubApi<{ sha: string }>(
+        `${this.repositoryApiBase()}/git/commits`,
+        {
+          method: "POST",
+          body: {
+            message,
+            tree: tree.sha,
+            parents: [current.head],
+          },
+        }
+      );
+      await this.githubApi(
+        `${this.repositoryApiBase()}/git/refs/${encodeURIComponent(`heads/${this.connection.branch}`)}`,
+        {
+          method: "PATCH",
+          body: { sha: commit.sha, force: false },
+        }
+      );
+
+      const nextEntries = new Map(currentMap);
+      for (const { entry } of blobs) {
+        nextEntries.set(entry.path, {
+          path: entry.path,
+          type: "blob",
+          sha: entry.sha,
+          mode: entry.mode,
+        });
+      }
+      for (const path of deletions) nextEntries.delete(path);
+      const nextState: RemoteRepositoryState = {
+        ...current,
+        head: commit.sha,
+        treeSha: tree.sha,
+        entries: [...nextEntries.values()],
+        commits: [
+          {
+            oid: commit.sha,
+            shortOid: commit.sha.slice(0, 7),
+            message,
+            author: APP_AUTHOR.name,
+            timestamp: Date.now(),
+          },
+          ...current.commits,
+        ].slice(0, 6),
+        fetchedAt: Date.now(),
+      };
+      await this.saveRemoteState(nextState);
+      this.markSynced();
+
+      try {
+        const refreshed = await this.fetchRemoteState();
+        await this.hydrateRemoteState(refreshed);
+        return { snapshot: await this.snapshot(), pushed: true, notice: null };
+      } catch {
+        return {
+          snapshot: await this.snapshot(),
+          pushed: true,
+          notice: "已通过 GitHub API 提交；本地缓存刷新失败，下次同步时会自动补齐。",
+        };
+      }
+    } catch (error) {
+      const friendly = friendlyGitError(error);
+      if (
+        friendly.code === "NETWORK" ||
+        friendly.code === "AUTH" ||
+        friendly.code === "CONFLICT" ||
+        friendly.code === "CANCELLED"
+      ) {
+        const snapshot = await this.snapshot();
+        return {
+          snapshot,
+          pushed: false,
+          notice:
+            snapshot.sync.pendingChanges === 0
+              ? "无法连接 GitHub，当前显示设备上的仓库缓存。"
+              : friendly.code === "CONFLICT"
+                ? "远端已有冲突修改，改动已保留在手机上；请先同步或强制覆盖。"
+                : friendly.code === "CANCELLED"
+                  ? "提交已取消，改动仍保留在手机上。"
+                  : "改动已保存在手机上；恢复 GitHub 连接后点“立即同步”即可提交。",
+        };
+      }
+      throw friendly;
+    }
+  }
+
+  private async createGithubBlob(bytes: Uint8Array): Promise<string> {
+    const blob = await this.githubApi<{ sha: string }>(
+      `${this.repositoryApiBase()}/git/blobs`,
+      {
+        method: "POST",
+        body: { content: bytesToBase64(bytes), encoding: "base64" },
+      }
+    );
+    return blob.sha;
   }
 
   private async remoteBranchHead(source: ParsedInstallSource): Promise<{
@@ -1042,41 +1220,41 @@ export class AndroidGitRepository {
     revision: string;
   }> {
     try {
-      const refs = await git.listServerRefs({
-        http: nativeGitHttp,
-        url: source.remoteUrl,
-        protocolVersion: 2,
-        symrefs: true,
-        onAuth: () => this.auth(),
-      });
-      this.ensureNetworkOperationActive();
-      const headRef = refs.find((ref) => ref.ref === "HEAD");
-      const branch =
-        source.branch ||
-        headRef?.target?.replace("refs/heads/", "") ||
-        "main";
-      const fullRef = `refs/heads/${branch}`;
-      const revision = refs.find((ref) => ref.ref === fullRef)?.oid;
-      if (!revision) {
-        throw new MobileGitError(`上游分支 ${branch} 不存在`, "INVALID_REPO");
+      const base = `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}`;
+      let branch = source.branch;
+      if (!branch) {
+        const info = await this.githubApi<{ default_branch?: string }>(base);
+        branch = info.default_branch || "main";
       }
-      return { branch, revision };
+      const ref = await this.githubApi<{ object: { sha: string } }>(
+        `${base}/git/ref/${encodeURIComponent(`heads/${branch}`)}`
+      );
+      return { branch, revision: ref.object.sha };
     } catch (error) {
       throw friendlyGitError(error);
     }
   }
 
-  private async githubApi<T>(path: string): Promise<T> {
+  private async githubApi<T>(
+    path: string,
+    options: { method?: string; body?: unknown } = {}
+  ): Promise<T> {
     this.ensureNetworkOperationActive();
+    const body =
+      options.body === undefined
+        ? undefined
+        : new TextEncoder().encode(JSON.stringify(options.body));
     const response = await nativeGitHttp.request({
       url: `https://api.github.com${path}`,
-      method: "GET",
+      method: options.method ?? "GET",
       headers: {
         Accept: "application/vnd.github+json",
         Authorization: `Bearer ${this.token}`,
+        ...(body ? { "Content-Type": "application/json" } : {}),
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": navigator.userAgent,
       },
+      body: body ? oneChunk(body) : undefined,
       fetchOptions: { timeoutMs: 30_000 },
     });
     const bytes = await collectBody(response.body);
@@ -1095,6 +1273,8 @@ export class AndroidGitRepository {
           ? "AUTH"
           : response.statusCode === 404
             ? "INVALID_REPO"
+            : response.statusCode === 409 || response.statusCode === 422
+              ? "CONFLICT"
             : "NETWORK";
       throw new MobileGitError(message, code);
     }
@@ -1103,23 +1283,6 @@ export class AndroidGitRepository {
     } catch {
       throw new MobileGitError("GitHub 返回了无法解析的数据", "NETWORK");
     }
-  }
-
-  private async githubContents(
-    source: ParsedInstallSource,
-    revision: string,
-    repositoryPath: string | null
-  ): Promise<GithubContentEntry[]> {
-    const path = repositoryPath
-      ? repositoryPath.split("/").map(encodeURIComponent).join("/")
-      : "";
-    const response = await this.githubApi<GithubContentEntry | GithubContentEntry[]>(
-      `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/contents/${path}?ref=${encodeURIComponent(revision)}`
-    );
-    if (Array.isArray(response) && response.length >= 1000) {
-      throw new MobileGitError("上游单个目录超过 GitHub API 的 1000 条限制", "INVALID_REPO");
-    }
-    return Array.isArray(response) ? response : [response];
   }
 
   private async githubTree(
@@ -1141,24 +1304,21 @@ export class AndroidGitRepository {
     repositoryPath: string | null
   ): Promise<Array<{ path: string; sha: string; mode?: string }>> {
     const rootPath = repositoryPath ? safeRepoRelativePath(repositoryPath) : "";
-    const files: Array<{ path: string; sha: string; mode?: string }> = [];
-    const collect = async (remotePath: string | null) => {
-      this.ensureNetworkOperationActive();
-      const entries = await this.githubContents(source, revision, remotePath);
-      for (const entry of entries) {
-        if (isIgnoredRemotePath(entry.path)) continue;
-        if (entry.type === "dir") await collect(entry.path);
-        else if (entry.type === "file" || entry.type === "symlink") {
-          files.push({
-            path: entry.path,
-            sha: entry.sha,
-            mode: entry.type === "symlink" ? "120000" : entry.mode,
-          });
-        }
-      }
-    };
-    await collect(rootPath || null);
-    return files;
+    const tree = await this.githubTree(source, revision);
+    return tree
+      .filter(
+        (entry) =>
+          entry.type === "blob" &&
+          !isIgnoredRemotePath(entry.path) &&
+          (!rootPath ||
+            entry.path === rootPath ||
+            entry.path.startsWith(`${rootPath}/`))
+      )
+      .map((entry) => ({
+        path: entry.path,
+        sha: entry.sha,
+        mode: entry.mode,
+      }));
   }
 
   private async downloadGithubSkill(
@@ -1185,10 +1345,12 @@ export class AndroidGitRepository {
     if (!files.some((entry) => /(?:^|\/)skill\.md$/i.test(entry.path))) {
       throw new MobileGitError("上游已不存在这个 Skill 目录", "INVALID_REPO");
     }
+    const rootSkillPaths = rootPath
+      ? [`${rootPath}/SKILL.md`, `${rootPath}/skill.md`]
+      : ["SKILL.md", "skill.md"];
     if (
       files.some(
-        (entry) =>
-          entry.mode === "120000" && /(?:^|\/)skill\.md$/i.test(entry.path)
+        (entry) => entry.mode === "120000" && rootSkillPaths.includes(entry.path)
       )
     ) {
       throw new MobileGitError("上游 SKILL.md 不能是符号链接", "INVALID_REPO");
@@ -1221,6 +1383,7 @@ export class AndroidGitRepository {
           await pfs.symlink(new TextDecoder().decode(bytes), outputPath);
         } else {
           await pfs.writeFile(outputPath, bytes);
+          if (entry.mode === "100755") await pfs.chmod(outputPath, 0o755);
         }
       }
     }
@@ -1234,59 +1397,60 @@ export class AndroidGitRepository {
     const rootPrefix = source.subpath
       ? `${safeRepoRelativePath(source.subpath)}/`
       : "";
-    const documents = tree
-      .filter(
-        (entry) =>
-          entry.type === "blob" &&
-          entry.mode !== "120000" &&
-          /(?:^|\/)skill\.md$/i.test(entry.path) &&
-          (!rootPrefix || entry.path.startsWith(rootPrefix)) &&
-          !isIgnoredRemotePath(entry.path)
-      )
-      .sort((a, b) => a.path.split("/").length - b.path.split("/").length);
-    const directories: string[] = [];
-    for (const document of documents) {
-      const slash = document.path.lastIndexOf("/");
-      const dir = slash < 0 ? "" : document.path.slice(0, slash);
-      if (
-        directories.some(
-          (parent) => parent === "" || dir === parent || dir.startsWith(`${parent}/`)
-        )
-      ) {
-        continue;
-      }
-      directories.push(dir);
-    }
-    if (directories.length === 0) {
+    const packageFiles = tree.filter(
+      (entry) =>
+        entry.type === "blob" &&
+        !isIgnoredRemotePath(entry.path) &&
+        (!rootPrefix || entry.path.startsWith(rootPrefix))
+    );
+    const documents = packageFiles.filter((entry) =>
+      /(?:^|\/)(?:SKILL|skill)\.md$/i.test(entry.path)
+    );
+    if (documents.length === 0) {
       throw new MobileGitError("这个仓库中没有找到含 SKILL.md 的 Skill", "INVALID_REPO");
     }
-    const skills = await Promise.all(
-      directories.map(async (dir) => {
-        const document = documents.find(
-          (entry) =>
-            entry.path === (dir ? `${dir}/SKILL.md` : "SKILL.md") ||
-            entry.path === (dir ? `${dir}/skill.md` : "skill.md")
-        ) ??
-        documents.find((entry) =>
-          dir ? entry.path.startsWith(`${dir}/`) : !entry.path.includes("/")
-        );
-        if (!document) throw new MobileGitError("Skill 缺少 SKILL.md", "INVALID_REPO");
-        const blob = await this.githubApi<{ content: string; encoding: string }>(
-          `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/git/blobs/${document.sha}`
-        );
-        if (blob.encoding !== "base64") {
-          throw new MobileGitError("GitHub 返回了不支持的文本编码", "NETWORK");
-        }
-        const markdown = new TextDecoder().decode(base64ToBytes(blob.content));
-        const parsed = parseSkillMarkdown(markdown);
-        const fallback = dir ? dir.split("/").pop() || dir : source.repo;
-        return {
-          relPath: dir || ".",
-          name: parsed.name || fallback,
-          description: parsed.description,
-        } satisfies RemoteSkillPreview;
-      })
+    const packageRoot = rootPrefix.replace(/\/$/, "");
+    if (
+      packageFiles.some(
+        (entry) =>
+          entry.mode === "120000" &&
+          (entry.path ===
+            (packageRoot ? `${packageRoot}/SKILL.md` : "SKILL.md") ||
+            entry.path ===
+              (packageRoot ? `${packageRoot}/skill.md` : "skill.md"))
+      )
+    ) {
+      throw new MobileGitError("上游总入口 SKILL.md 不能是符号链接", "INVALID_REPO");
+    }
+    const rootDocument = documents.find(
+      (entry) =>
+        entry.path === (packageRoot ? `${packageRoot}/SKILL.md` : "SKILL.md") ||
+        entry.path === (packageRoot ? `${packageRoot}/skill.md` : "skill.md")
     );
+    const blob = rootDocument
+      ? await this.githubApi<{ content: string; encoding: string }>(
+          `/repos/${encodeURIComponent(source.owner)}/${encodeURIComponent(source.repo)}/git/blobs/${rootDocument.sha}`
+        )
+      : null;
+    if (blob && blob.encoding !== "base64") {
+      throw new MobileGitError("GitHub 返回了不支持的文本编码", "NETWORK");
+    }
+    const markdown = blob
+      ? new TextDecoder().decode(base64ToBytes(blob.content))
+      : "";
+    const parsed = blob
+      ? parseSkillMarkdown(markdown)
+      : { name: null, description: null };
+    const fallbackName =
+      (packageRoot ? packageRoot.split("/").filter(Boolean).pop() : source.repo) ||
+      source.repo;
+    const preview: RemoteSkillPreview = {
+      relPath: packageRoot || ".",
+      name: parsed.name || fallbackName,
+      description:
+        parsed.description ||
+        `GitHub 技能包 · ${source.owner}/${source.repo}`,
+    };
     const cacheKey = `github:${newId()}`;
     this.remotePreviewSessions.set(cacheKey, {
       source,
@@ -1303,7 +1467,7 @@ export class AndroidGitRepository {
       subpath: source.subpath,
       revision: head.revision,
       tempDir: cacheKey,
-      skills: skills.sort((a, b) => a.name.localeCompare(b.name, "zh-CN")),
+      skills: [preview],
     };
   }
 
@@ -1357,6 +1521,7 @@ export class AndroidGitRepository {
               stage,
               cached.tree
             );
+            await ensurePackageEntry(stage, preview.name, cached.source);
             await pfs.rename(stage, join(this.dir, destination));
           } catch (error) {
             await removeTree(stage).catch(() => undefined);
@@ -1608,6 +1773,7 @@ export class AndroidGitRepository {
                   skill.source.subpath,
                   stage
                 );
+                await ensurePackageEntry(stage, skill.name, group.source);
                 originalMeta = await readText(metaPath);
                 onProgress?.(`正在写入 ${skill.name}…`);
                 await pfs.rename(localDir, backupDir);
@@ -1719,7 +1885,7 @@ export class AndroidGitRepository {
       ])
     );
     const localDir = join(this.dir, skill.path);
-    const localFiles = await walkFiles(localDir);
+    const localFiles = await walkAllFiles(localDir);
     const localEntries = await Promise.all(
       localFiles.map(async (file) => {
         const relative = file.slice(localDir.length + 1);
@@ -1727,6 +1893,10 @@ export class AndroidGitRepository {
       })
     );
     const localMap = new Map(localEntries);
+    if (!remoteMap.has("SKILL.md") && !remoteMap.has("skill.md")) {
+      localMap.delete("SKILL.md");
+      localMap.delete("skill.md");
+    }
     return (
       localMap.size === remoteMap.size &&
       [...localMap].every(([path, sha]) => remoteMap.get(path) === sha)
@@ -2088,7 +2258,9 @@ export class AndroidGitRepository {
 }
 
 export async function removeLocalClone(connection: RepoConnection): Promise<void> {
-  await removeTree(join(REPO_ROOT, repoStorageKey(connection.remoteUrl)));
+  const key = repoStorageKey(connection.remoteUrl);
+  await removeTree(join(REPO_ROOT, key));
+  await removeTree(join(CACHE_ROOT, `remote-state-${key}.json`));
 }
 
 export function isNativeAndroid(): boolean {

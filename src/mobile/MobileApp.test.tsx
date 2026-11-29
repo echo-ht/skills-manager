@@ -134,17 +134,16 @@ describe("Android preview navigation", () => {
       preview.click();
       await Promise.resolve();
     });
-    expect(container.textContent).toContain("remote-review");
+    expect(container.textContent).toContain("community-skills");
 
     const install = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
-      (button) => button.textContent?.includes("安装 2 个")
+      (button) => button.textContent?.includes("安装 1 个")
     )!;
     await act(async () => {
       install.click();
       await Promise.resolve();
     });
-    expect(container.textContent).toContain("remote-review");
-    expect(container.textContent).toContain("release-notes");
+    expect(container.textContent).toContain("community-skills");
   });
 
   it("checks and applies upstream updates", async () => {

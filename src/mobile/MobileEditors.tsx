@@ -183,7 +183,7 @@ export function SkillEditor({ open, skill, busy, onSave, onClose }: SkillEditorP
     <MobileSheet
       open={open}
       title={skill ? "编辑 Skill" : "新建 Skill"}
-      description="保存后会自动创建 Git commit，并尝试 push 到远端。"
+      description="保存后会通过 GitHub API 创建一个远程 commit。"
       fullScreen
       closeDisabled={busy}
       onClose={onClose}

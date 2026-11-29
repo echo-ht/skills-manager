@@ -110,11 +110,11 @@ Every installer ships the CLI inside the app — see [Where the binary lives](#w
 
 ## Android (remote repository manager)
 
-The Android app manages the same Git-backed skills repository from a phone. It intentionally omits desktop Agent deployment: it keeps a real local Git clone, turns Skill and Preset edits into commits, and pushes them automatically. A failed push leaves the commit safely on-device for retry.
+The Android app manages the same Git-backed skills repository from a phone. It intentionally omits desktop Agent deployment and never clones `.git` metadata. A lightweight local file cache powers the UI, while Skill and Preset edits are submitted atomically through GitHub's Git Data API. Failed API writes stay safely on-device for retry.
 
-The Skills screen can preview and install skills from other GitHub repositories while preserving their source URL, branch, and subdirectory. Git-sourced skills can be checked for upstream updates and updated individually or in bulk.
+The Skills screen can install another GitHub repository as one package while preserving its source URL, branch, and subdirectory. Nested `SKILL.md` files stay inside that package and are managed through its single top-level entry. Git-sourced packages can be checked for upstream updates and updated individually or in bulk.
 
-Settings includes **Force sync remote**, which discards all local commits and uncommitted work on that device and resets the clone to the remote branch without modifying the remote repository.
+Settings includes **Force sync remote**, which discards pending local edits and reloads the GitHub branch without modifying the remote repository.
 
 APKs are built by GitHub Actions, so no local Android SDK setup is required:
 
