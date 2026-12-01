@@ -600,6 +600,23 @@ describe("Android Git repository integration", () => {
     httpRequest.mockImplementation(liveHttpRequest);
   });
 
+  it("opens an existing cache without waiting for the network", async () => {
+    httpRequest.mockClear();
+    const reopened = await RepositoryClass.connectConnection(
+      {
+        owner: "test",
+        repo: "skills",
+        branch: "main",
+        remoteUrl: serverUrl,
+      },
+      "test-token"
+    );
+    expect(httpRequest).not.toHaveBeenCalled();
+    const snapshot = await reopened.snapshot();
+    expect(snapshot.skills.some((skill) => skill.name === "gamma")).toBe(true);
+    expect(snapshot.sync.pendingChanges).toBe(0);
+  });
+
   it("keeps a local change when the API write fails, then recovers on sync", async () => {
     httpRequest.mockImplementation(async (options) => {
       if (

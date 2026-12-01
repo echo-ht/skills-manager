@@ -80,6 +80,7 @@ interface RemoteRepositoryState {
   entries: RemoteTreeEntry[];
   commits: GitCommitSummary[];
   fetchedAt: number;
+  localDirty?: boolean;
 }
 
 interface LocalFileState {
@@ -655,6 +656,9 @@ export class AndroidGitRepository {
     await cleanupRemotePreviews();
     repo.remoteState = await repo.loadPersistedRemoteState();
     const savedState = repo.remoteState;
+    if (savedState && (await exists(repo.dir))) {
+      return repo;
+    }
     onProgress?.("正在读取 GitHub 仓库…");
     try {
       const info = await repo.githubApi<{ default_branch?: string }>(
@@ -776,6 +780,7 @@ export class AndroidGitRepository {
         timestamp: Date.parse(entry.commit.author.date),
       })),
       fetchedAt: Date.now(),
+      localDirty: false,
     };
   }
 
@@ -934,7 +939,7 @@ export class AndroidGitRepository {
   private async syncSummary(): Promise<SyncSummary> {
     const state = this.remoteState;
     let pendingChanges = 0;
-    if (state && (await exists(this.dir))) {
+    if (state?.localDirty === true && (await exists(this.dir))) {
       const changes = await this.collectLocalChanges(state.entries);
       pendingChanges = changes.uploads.length + changes.deletions.length;
     }
@@ -1174,7 +1179,22 @@ export class AndroidGitRepository {
     onProgress?: (message: string) => void
   ): Promise<MutationResult> {
     this.beginNetworkOperation();
-    await action();
+    if (this.remoteState && this.remoteState.localDirty !== true) {
+      await this.saveRemoteState({ ...this.remoteState, localDirty: true });
+    }
+    try {
+      await action();
+    } catch (error) {
+      if (this.remoteState) {
+        const changes = await this.collectLocalChanges(this.remoteState.entries).catch(
+          () => null
+        );
+        if (changes && changes.uploads.length === 0 && changes.deletions.length === 0) {
+          await this.saveRemoteState({ ...this.remoteState, localDirty: false });
+        }
+      }
+      throw error;
+    }
     onProgress?.("正在通过 GitHub API 提交…");
     return this.commitLocalChanges(message, onProgress);
   }
@@ -1190,7 +1210,10 @@ export class AndroidGitRepository {
 
     try {
       const current = await this.fetchRemoteState();
-      const localChanges = await this.collectLocalChanges(baseState.entries);
+      const localChanges =
+        baseState.localDirty === false
+          ? { uploads: [], deletions: [] }
+          : await this.collectLocalChanges(baseState.entries);
       const baseMap = new Map(baseState.entries.map((entry) => [entry.path, entry]));
       const currentMap = new Map(current.entries.map((entry) => [entry.path, entry]));
       const uploads: LocalFileState[] = [];
@@ -1348,6 +1371,7 @@ export class AndroidGitRepository {
             ...current.commits,
           ].slice(0, 6),
           fetchedAt: Date.now(),
+          localDirty: false,
         });
         this.markSynced();
         return { snapshot: await this.snapshot(), pushed: true, notice: null };
