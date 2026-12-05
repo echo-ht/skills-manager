@@ -205,7 +205,7 @@ export function ConnectScreen({
           onClick={() => onConnect(remote, token)}
         >
           {busy ? <Loader2 className="spin" size={20} /> : <Cloud size={20} />}
-          {busy ? progress || "正在连接…" : "读取并打开仓库"}
+          {busy ? progress || "正在连接…" : "克隆并打开仓库"}
         </button>
       </section>
 
@@ -229,14 +229,14 @@ function syncCopy(sync: SyncSummary) {
     case "ahead":
       return {
         title: "本地提交待推送",
-        body: "改动已保存在手机上，点同步即可通过 GitHub API 提交。",
+        body: "内容已经安全提交，点同步即可重试 push。",
         tone: "warning",
         icon: CloudOff,
       };
     case "behind":
       return {
         title: "远端有新提交",
-        body: "点同步以重新读取 GitHub 上的最新内容。",
+        body: "点同步以安全 fast-forward 到最新版本。",
         tone: "info",
         icon: Cloud,
       };
@@ -1067,7 +1067,7 @@ export function SettingsScreen({
             <h2>本机数据</h2>
           </div>
           <p className="mobile-muted-copy">
-            强制同步会丢弃当前设备上所有未提交的文件修改，并使本地缓存与 GitHub 远端完全一致。
+            强制同步会丢弃当前设备上所有未推送的提交、文件修改和未跟踪内容，并使本地仓库与远端完全一致。
           </p>
           <button
             className="mobile-danger-row"
@@ -1079,7 +1079,7 @@ export function SettingsScreen({
             强制同步远程仓库
           </button>
           <p className="mobile-muted-copy">
-            仓库缓存保存在应用私有存储中。断开连接不会删除 GitHub 上的远端内容。
+            本地 Git 副本保存在应用私有存储中。断开连接不会删除已经推送的远端内容。
           </p>
           <button
             className="mobile-danger-row"

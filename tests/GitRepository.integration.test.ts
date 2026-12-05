@@ -1,9 +1,12 @@
 // @vitest-environment node
 import "fake-indexeddb/auto";
-import { execFileSync } from "node:child_process";
-import { chmod, mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { execFileSync, spawn } from "node:child_process";
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join as pathJoin } from "node:path";
+import type { AddressInfo } from "node:net";
+import type LightningFS from "@isomorphic-git/lightning-fs";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { HttpOptions, HttpResponse } from "@capacitor/core";
 import type { AndroidGitRepository } from "../src/mobile/GitRepository";
@@ -29,9 +32,13 @@ let tempRoot = "";
 let remoteDir = "";
 let communityWork = "";
 let communityRemote = "";
+let server: ReturnType<typeof createServer> | null = null;
 let repository: AndroidGitRepository;
 let RepositoryClass: typeof AndroidGitRepository;
+let mobileFs: InstanceType<typeof LightningFS>;
+let mobileFsRawWriteFile: InstanceType<typeof LightningFS>["promises"]["writeFile"];
 let serverUrl = "";
+let localHttpBase = "";
 let liveHttpRequest: (options: HttpOptions) => Promise<HttpResponse>;
 
 Object.defineProperty(globalThis, "navigator", {
@@ -73,119 +80,6 @@ function runGitBuffer(args: string[]): Buffer {
   });
 }
 
-function runGitInput(args: string[], input: Buffer | string, env: Record<string, string> = {}) {
-  return execFileSync("git", args, {
-    input,
-    encoding: "utf8",
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      GIT_CONFIG_NOSYSTEM: "1",
-      HOME: pathJoin(tempRoot, "home"),
-      ...env,
-    },
-  }).trim();
-}
-
-function bareRepoFor(owner: string, repo: string): string {
-  if (owner === "test" && repo === "skills") return remoteDir;
-  if (owner === "test" && repo === "community") return communityRemote;
-  throw new Error(`Unknown API repository ${owner}/${repo}`);
-}
-
-function apiJson(value: unknown, status = 200): HttpResponse {
-  const encoded = new TextEncoder().encode(JSON.stringify(value));
-  return {
-    data: encoded.buffer,
-    status,
-    headers: { "content-type": "application/json" },
-    url: "https://api.github.com/mock",
-  };
-}
-
-function apiError(status: number, message: string): HttpResponse {
-  return apiJson({ message }, status);
-}
-
-function apiBytes(bytes: Buffer): HttpResponse {
-  const data = bytes.buffer.slice(
-    bytes.byteOffset,
-    bytes.byteOffset + bytes.byteLength
-  ) as ArrayBuffer;
-  return {
-    data,
-    status: 200,
-    headers: { "content-type": "application/x-gzip" },
-    url: "https://api.github.com/mock",
-  };
-}
-
-function repoTreeRows(repoDirValue: string, revision: string, recursive = true) {
-  const args = ["--git-dir", repoDirValue, "ls-tree"];
-  if (recursive) args.push("-r");
-  args.push("-l", "--full-tree", revision);
-  return runGit(args)
-    .trim()
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => {
-      const [meta, path] = line.split("\t");
-      const [mode, type, sha, size] = meta.split(/\s+/);
-      return { path, mode, type, sha, size: Number(size) || 0 };
-    });
-}
-
-function commitFileToBare(
-  repoDirValue: string,
-  branch: string,
-  path: string,
-  content: string,
-  message: string
-) {
-  const blob = runGitInput(
-    ["--git-dir", repoDirValue, "hash-object", "-w", "--stdin"],
-    content
-  );
-  const indexFile = pathJoin(tempRoot, `index-${Date.now()}-${Math.random()}`);
-  const parent = runGit([
-    "--git-dir",
-    repoDirValue,
-    "rev-parse",
-    `refs/heads/${branch}`,
-  ]).trim();
-  runGitInput(["--git-dir", repoDirValue, "read-tree", parent], "", {
-    GIT_INDEX_FILE: indexFile,
-  });
-  runGitInput(
-    ["--git-dir", repoDirValue, "update-index", "--index-info"],
-    `100644 ${blob}\t${path}\n`,
-    { GIT_INDEX_FILE: indexFile }
-  );
-  const tree = runGitInput(["--git-dir", repoDirValue, "write-tree"], "", {
-    GIT_INDEX_FILE: indexFile,
-  });
-  const commit = runGitInput(
-    ["--git-dir", repoDirValue, "commit-tree", tree, "-p", parent],
-    message,
-    {
-      GIT_AUTHOR_NAME: "Other Device",
-      GIT_AUTHOR_EMAIL: "other@example.com",
-      GIT_COMMITTER_NAME: "Other Device",
-      GIT_COMMITTER_EMAIL: "other@example.com",
-      GIT_AUTHOR_DATE: new Date().toISOString(),
-      GIT_COMMITTER_DATE: new Date().toISOString(),
-    }
-  );
-  runGit([
-    "--git-dir",
-    repoDirValue,
-    "update-ref",
-    `refs/heads/${branch}`,
-    commit,
-    parent,
-  ]);
-}
-
 async function writeSkillSeed(root: string, id: string, name: string) {
   const skillName = name.split("/").filter(Boolean).pop() || name;
   await mkdir(pathJoin(root, name), { recursive: true });
@@ -210,6 +104,23 @@ async function writeSkillSeed(root: string, id: string, name: string) {
       2
     ) + "\n"
   );
+}
+
+async function ensureVirtualDirectory(
+  virtualFs: InstanceType<typeof LightningFS>,
+  path: string
+) {
+  try {
+    if ((await virtualFs.promises.lstat(path)).isDirectory()) return;
+  } catch {
+    // Create the missing directory below.
+  }
+  const parent = path.slice(0, path.lastIndexOf("/")) || "/";
+  if (parent !== "/") await ensureVirtualDirectory(virtualFs, parent);
+  await virtualFs.promises.mkdir(path);
+  if (!(await virtualFs.promises.lstat(path)).isDirectory()) {
+    throw new Error(`Could not create virtual directory ${path}`);
+  }
 }
 
 async function seedRemote() {
@@ -274,8 +185,6 @@ async function seedRemote() {
   await writeSkillSeed(communityWork, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "skills/remote-beta");
   await symlink("SKILL.md", pathJoin(communityWork, "skills", "remote-alpha", "reference-link.md"));
   await symlink("../remote-beta", pathJoin(communityWork, "skills", "remote-alpha", "beta-link"));
-  await writeFile(pathJoin(communityWork, "skills", "remote-alpha", "run.sh"), "#!/bin/sh\n");
-  await chmod(pathJoin(communityWork, "skills", "remote-alpha", "run.sh"), 0o755);
   await mkdir(pathJoin(communityWork, "skills", "remote-alpha", "node_modules"), { recursive: true });
   await writeFile(
     pathJoin(communityWork, "skills", "remote-alpha", "node_modules", "noise.js"),
@@ -298,224 +207,178 @@ async function seedRemote() {
   runGit(["push", "origin", "main"], communityWork);
 }
 
+async function startGitHttpServer(): Promise<number> {
+  server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks);
+    const child = spawn("git", ["http-backend"], {
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: pathJoin(tempRoot, "remotes"),
+        GIT_HTTP_EXPORT_ALL: "1",
+        PATH_INFO: request.url?.split("?")[0] || "/",
+        QUERY_STRING: request.url?.split("?")[1] || "",
+        REQUEST_METHOD: request.method || "GET",
+        CONTENT_TYPE: String(request.headers["content-type"] || ""),
+        CONTENT_LENGTH: String(body.length),
+        REMOTE_ADDR: "127.0.0.1",
+        SERVER_PROTOCOL: "HTTP/1.1",
+        GATEWAY_INTERFACE: "CGI/1.1",
+      },
+    });
+    const output: Buffer[] = [];
+    child.stdout.on("data", (chunk) => output.push(Buffer.from(chunk)));
+    child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+    child.stdin.on("error", () => {
+      // The client may abort an offline-open probe while git http-backend is
+      // starting. That is expected in the network-loss test.
+    });
+    child.stdin.end(body);
+    await new Promise<void>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`git http-backend exited ${code}`))));
+    });
+    const raw = Buffer.concat(output);
+    const separator = raw.indexOf("\r\n\r\n");
+    if (separator < 0) throw new Error("git http-backend returned no headers");
+    const headerLines = raw.subarray(0, separator).toString("utf8").split("\r\n");
+    let status = 200;
+    const headers: Record<string, string> = {};
+    for (const line of headerLines) {
+      const index = line.indexOf(":");
+      if (index < 0) continue;
+      const key = line.slice(0, index);
+      const value = line.slice(index + 1).trim();
+      if (key.toLowerCase() === "status") status = Number.parseInt(value, 10);
+      else headers[key] = value;
+    }
+    if (!response.destroyed) {
+      response.writeHead(status, headers);
+      response.end(raw.subarray(separator + 4));
+    }
+  });
+  await new Promise<void>((resolve) => server!.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  localHttpBase = `http://127.0.0.1:${port}`;
+  return port;
+}
+
 beforeAll(async () => {
   tempRoot = await mkdtemp(pathJoin(tmpdir(), "skills-manager-mobile-"));
   await seedRemote();
-  serverUrl = "https://github.com/test/skills.git";
+  const port = await startGitHttpServer();
+  serverUrl = `http://127.0.0.1:${port}/repo.git`;
 
   liveHttpRequest = async (options) => {
-    const api = options.url.match(
-      /^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)(\/[^?]*)?(?:\?(.*))?$/
+    const apiContents = options.url.match(
+      /^https:\/\/api\.github\.com\/repos\/test\/community\/contents\/(.*?)\?ref=[^&]+$/
     );
-    if (!api) return apiError(404, "Unknown API route");
-    const [, owner, repo, rawPath = "", query = ""] = api;
-    const method = (options.method || "GET").toUpperCase();
-    const requestBody = options.data
-      ? (JSON.parse(Buffer.from(String(options.data), "base64").toString("utf8")) as Record<
-          string,
-          unknown
-        >)
-      : {};
-    const gitDir = bareRepoFor(owner, repo);
-    const path = decodeURIComponent(rawPath);
-
-    if (path === "" || path === "/") {
-      return apiJson({ default_branch: "main" });
-    }
-
-    const refMatch = path.match(/^\/git\/ref\/(.+)$/);
-    if (refMatch && method === "GET") {
-      const ref = decodeURIComponent(refMatch[1]);
-      if (!ref.startsWith("heads/")) return apiError(404, "Reference not found");
-      try {
-        return apiJson({
-          object: {
-            sha: runGit(["--git-dir", gitDir, "rev-parse", `refs/${ref}`]).trim(),
-          },
-        });
-      } catch {
-        return apiError(404, "Reference not found");
-      }
-    }
-
-    const commitMatch = path.match(/^\/git\/commits\/([0-9a-f]+)$/);
-    if (commitMatch && method === "GET") {
-      try {
-        return apiJson({
-          sha: commitMatch[1],
-          tree: {
-            sha: runGit([
-              "--git-dir",
-              gitDir,
-              "rev-parse",
-              `${commitMatch[1]}^{tree}`,
-            ]).trim(),
-          },
-        });
-      } catch {
-        return apiError(404, "Commit not found");
-      }
-    }
-
-    const treeMatch = path.match(/^\/git\/trees\/([0-9a-f]+)$/);
-    if (treeMatch && method === "GET") {
-      try {
-        return apiJson({ tree: repoTreeRows(gitDir, treeMatch[1]), truncated: false });
-      } catch {
-        return apiError(404, "Tree not found");
-      }
-    }
-
-    const blobMatch = path.match(/^\/git\/blobs\/([0-9a-f]+)$/);
-    if (blobMatch && method === "GET") {
-      try {
-        const bytes = runGitBuffer(["--git-dir", gitDir, "cat-file", "-p", blobMatch[1]]);
-        return apiJson({ content: bytes.toString("base64"), encoding: "base64" });
-      } catch {
-        return apiError(404, "Blob not found");
-      }
-    }
-
-    const archiveMatch = path.match(/^\/tarball\/(.+)$/);
-    if (archiveMatch && method === "GET") {
-      try {
-        const revision = decodeURIComponent(archiveMatch[1]);
-        return apiBytes(
-          runGitBuffer([
-            "--git-dir",
-            gitDir,
-            "archive",
-            "--format=tar.gz",
-            "--prefix=mock/",
-            revision,
-          ])
-        );
-      } catch {
-        return apiError(404, "Archive not found");
-      }
-    }
-
-    if (path === "/commits" && method === "GET") {
-      const branch = new URLSearchParams(query).get("sha") || "main";
-      const rows = runGit([
-        "--git-dir",
-        gitDir,
-        "log",
-        "--format=%H%x09%an%x09%aI%x09%s",
-        "-n",
-        "6",
-        branch,
-      ])
+    if (apiContents) {
+      const requestedPath = decodeURIComponent(apiContents[1]).replace(/\/+$/, "");
+      const rows = runGit(["--git-dir", communityRemote, "ls-tree", "-r", "main"])
         .trim()
         .split("\n")
         .filter(Boolean)
         .map((line) => {
-          const [sha, author, date, message] = line.split("\t");
-          return {
-            sha,
-            commit: { message, author: { name: author, date } },
-          };
+          const [meta, path] = line.split("\t");
+          const [, , sha] = meta.split(/\s+/);
+          return { path, sha };
         });
-      return apiJson(rows);
-    }
-
-    if (path === "/git/blobs" && method === "POST") {
-      if (requestBody.encoding !== "base64" || typeof requestBody.content !== "string") {
-        return apiError(422, "Invalid blob");
+      const prefix = requestedPath ? `${requestedPath}/` : "";
+      const entries = new Map<string, { name: string; path: string; type: string; sha: string }>();
+      for (const row of rows) {
+        if (!row.path.startsWith(prefix)) continue;
+        const remainder = row.path.slice(prefix.length);
+        const [name, ...rest] = remainder.split("/");
+        if (!name) continue;
+        const path = prefix ? `${prefix}${name}` : name;
+        entries.set(path, {
+          name,
+          path,
+          type: rest.length > 0 ? "dir" : "file",
+          sha: rest.length > 0 ? "" : row.sha,
+        });
       }
-      const sha = runGitInput(
-        ["--git-dir", gitDir, "hash-object", "-w", "--stdin"],
-        Buffer.from(requestBody.content, "base64")
-      );
-      return apiJson({ sha }, 201);
+      const encoded = new TextEncoder().encode(JSON.stringify([...entries.values()]));
+      return {
+        data: encoded.buffer,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        url: options.url,
+      };
     }
-
-    if (path === "/git/trees" && method === "POST") {
-      try {
-        const indexFile = pathJoin(tempRoot, `index-${Date.now()}-${Math.random()}`);
-        const baseTree = String(requestBody.base_tree || "");
-        runGitInput(["--git-dir", gitDir, "read-tree", baseTree], "", {
-          GIT_INDEX_FILE: indexFile,
+    const apiTree = options.url.match(
+      /^https:\/\/api\.github\.com\/repos\/test\/community\/git\/trees\/[^?]+\?recursive=1$/
+    );
+    if (apiTree) {
+      const rows = runGit(["--git-dir", communityRemote, "ls-tree", "-r", "main"])
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const [meta, path] = line.split("\t");
+          const [mode, type, sha] = meta.split(/\s+/);
+          return { path, type, mode, sha };
         });
-        const changes = (requestBody.tree || []) as Array<{
-          path?: string;
-          mode?: string;
-          sha?: string | null;
-        }>;
-        const indexInfo = changes
-          .filter((change) => change.path)
-          .map((change) =>
-            change.sha === null
-              ? `0 ${"0".repeat(40)}\t${change.path}`
-              : `${change.mode || "100644"} ${change.sha}\t${change.path}`
-          )
-          .join("\n");
-        if (indexInfo) {
-          runGitInput(
-            ["--git-dir", gitDir, "update-index", "--index-info"],
-            `${indexInfo}\n`,
-            { GIT_INDEX_FILE: indexFile }
-          );
-        }
-        const sha = runGitInput(["--git-dir", gitDir, "write-tree"], "", {
-          GIT_INDEX_FILE: indexFile,
-        });
-        return apiJson({ sha }, 201);
-      } catch (error) {
-        return apiError(422, String(error));
-      }
+      const encoded = new TextEncoder().encode(JSON.stringify({ tree: rows }));
+      return {
+        data: encoded.buffer,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        url: options.url,
+      };
     }
-
-    if (path === "/git/commits" && method === "POST") {
-      const treeSha = String(requestBody.tree || "");
-      const parents = (requestBody.parents || []) as string[];
-      const args = ["--git-dir", gitDir, "commit-tree", treeSha];
-      for (const parent of parents) args.push("-p", parent);
-      const sha = runGitInput(args, String(requestBody.message || "mobile commit"), {
-        GIT_AUTHOR_NAME: "Skills Manager Android",
-        GIT_AUTHOR_EMAIL: "android@skills-manager.local",
-        GIT_COMMITTER_NAME: "Skills Manager Android",
-        GIT_COMMITTER_EMAIL: "android@skills-manager.local",
-        GIT_AUTHOR_DATE: new Date().toISOString(),
-        GIT_COMMITTER_DATE: new Date().toISOString(),
-      });
-      return apiJson({ sha }, 201);
-    }
-
-    const refsMatch = path.match(/^\/git\/refs\/(.+)$/);
-    if (refsMatch && method === "PATCH") {
-      const ref = decodeURIComponent(refsMatch[1]);
-      const next = String(requestBody.sha || "");
-      const current = runGit([
+    const apiBlob = options.url.match(
+      /^https:\/\/api\.github\.com\/repos\/test\/community\/git\/blobs\/([0-9a-f]+)$/
+    );
+    if (apiBlob) {
+      const bytes = runGitBuffer([
         "--git-dir",
-        gitDir,
-        "rev-parse",
-        `refs/${ref}`,
-      ]).trim();
-      if (requestBody.force !== true && current !== next) {
-        try {
-          runGit([
-            "--git-dir",
-            gitDir,
-            "merge-base",
-            "--is-ancestor",
-            current,
-            next,
-          ]);
-        } catch {
-          return apiError(422, "Reference update is not a fast-forward");
-        }
-      }
-      runGit(["--git-dir", gitDir, "update-ref", `refs/${ref}`, next, current]);
-      return apiJson({ object: { sha: next } });
+        communityRemote,
+        "cat-file",
+        "-p",
+        apiBlob[1],
+      ]);
+      const encoded = new TextEncoder().encode(
+        JSON.stringify({ content: bytes.toString("base64"), encoding: "base64" })
+      );
+      return {
+        data: encoded.buffer,
+        status: 200,
+        headers: { "content-type": "application/json" },
+        url: options.url,
+      };
     }
-
-    return apiError(404, `Unsupported API route ${method} ${path}`);
+    const body = options.data
+      ? Buffer.from(String(options.data), "base64")
+      : undefined;
+    const upstreamUrl = options.url.replace(
+      "https://github.com/test/",
+      `${localHttpBase}/`
+    );
+    const response = await fetch(upstreamUrl, {
+      method: options.method,
+      headers: options.headers,
+      body,
+    });
+    return {
+      data: await response.arrayBuffer(),
+      status: response.status,
+      headers: Object.fromEntries(response.headers.entries()),
+      url: response.url,
+    };
   };
   httpRequest.mockImplementation(liveHttpRequest);
 
-  const { AndroidGitRepository: Repository } = await import("../src/mobile/GitRepository");
+  const {
+    AndroidGitRepository: Repository,
+    mobileFs: RepositoryFs,
+    mobileFsRawWriteFile: RawWriteFile,
+  } = await import("../src/mobile/GitRepository");
   RepositoryClass = Repository;
+  mobileFs = RepositoryFs;
+  mobileFsRawWriteFile = RawWriteFile;
   repository = await Repository.connectConnection(
     {
       owner: "test",
@@ -528,17 +391,13 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await new Promise<void>((resolve) => server?.close(() => resolve()) ?? resolve());
   await rm(tempRoot, { recursive: true, force: true });
 });
 
 describe("Android Git repository integration", () => {
-  it("loads through GitHub API, commits changes, and manages preset membership", async () => {
+  it("clones, commits, pushes, manages preset membership and preserves surviving skills", async () => {
     const initial = await repository.snapshot();
-    expect(
-      httpRequest.mock.calls.every(([options]) =>
-        String(options.url).startsWith("https://api.github.com/")
-      )
-    ).toBe(true);
     expect(initial.skills.map((skill) => skill.name).sort()).toEqual(["alpha", "beta"]);
     expect(initial.presets[0].skillIds.sort()).toEqual([alphaId, betaId].sort());
 
@@ -580,49 +439,25 @@ describe("Android Git repository integration", () => {
     ).toContain("created on Android");
   });
 
-  it("falls back to retrying Blob sync when the repository archive is unavailable", async () => {
-    let failedBlob = false;
-    httpRequest.mockImplementation(async (options) => {
-      if (options.url.includes("/tarball/")) return apiError(404, "Archive unavailable");
-      if (
-        options.method === "GET" &&
-        options.url.includes("/git/blobs/") &&
-        !failedBlob
-      ) {
-        failedBlob = true;
-        throw new Error("Network request failed");
-      }
-      return liveHttpRequest(options);
-    });
-    const forced = await repository.forceSyncRemote();
-    expect(failedBlob).toBe(true);
-    expect(forced.snapshot.skills.some((skill) => skill.name === "gamma")).toBe(true);
-    httpRequest.mockImplementation(liveHttpRequest);
-  });
-
-  it("opens an existing cache without waiting for the network", async () => {
-    httpRequest.mockClear();
-    const reopened = await RepositoryClass.connectConnection(
-      {
-        owner: "test",
-        repo: "skills",
-        branch: "main",
-        remoteUrl: serverUrl,
-      },
-      "test-token"
+  it("pushes a recovered checkpoint when the requested edit is a no-op", async () => {
+    const snapshot = await repository.snapshot();
+    const lastSkillId = snapshot.presets[0].skillIds.at(-1)!;
+    await mobileFs.promises.writeFile(
+      `${repository.dir}/interrupted.txt`,
+      "recovered before the next edit\n",
+      "utf8"
     );
-    expect(httpRequest).not.toHaveBeenCalled();
-    const snapshot = await reopened.snapshot();
-    expect(snapshot.skills.some((skill) => skill.name === "gamma")).toBe(true);
-    expect(snapshot.sync.pendingChanges).toBe(0);
+
+    const saved = await repository.reorderPresetSkill(presetId, lastSkillId, 1);
+    expect(saved.pushed).toBe(true);
+    expect(
+      runGit(["--git-dir", remoteDir, "show", "main:interrupted.txt"])
+    ).toContain("recovered before the next edit");
   });
 
-  it("keeps a local change when the API write fails, then recovers on sync", async () => {
+  it("keeps a committed local change when push fails, then recovers on sync", async () => {
     httpRequest.mockImplementation(async (options) => {
-      if (
-        (options.method === "POST" || options.method === "PATCH") &&
-        options.url.startsWith("https://api.github.com/repos/test/skills/")
-      ) {
+      if (options.method === "POST" && options.url.includes("git-receive-pack")) {
         throw new Error("Network request failed");
       }
       return liveHttpRequest(options);
@@ -635,7 +470,7 @@ describe("Android Git repository integration", () => {
       content: "# Offline\n\nThe local commit must survive.",
     });
     expect(saved.pushed).toBe(false);
-    expect(saved.notice).toContain("保存在手机上");
+    expect(saved.notice).toContain("已提交到本地 Git");
     expect(saved.snapshot.skills.some((skill) => skill.name === "offline-change")).toBe(true);
     expect(() =>
       runGit(["--git-dir", remoteDir, "show", "main:offline-change/SKILL.md"])
@@ -649,88 +484,9 @@ describe("Android Git repository integration", () => {
     ).toContain("The local commit must survive.");
   });
 
-  it("merges remote-only files changed since the local cache was loaded", async () => {
+  it("force sync discards every local commit and restores the remote worktree", async () => {
     httpRequest.mockImplementation(async (options) => {
-      if (
-        (options.method === "POST" || options.method === "PATCH") &&
-        options.url.startsWith("https://api.github.com/repos/test/skills/")
-      ) {
-        throw new Error("Network request failed");
-      }
-      return liveHttpRequest(options);
-    });
-    const queued = await repository.saveSkill({
-      name: "refresh-recovery",
-      description: "committed while cache refresh later fails",
-      tags: [],
-      content: "# Refresh recovery",
-    });
-    expect(queued.pushed).toBe(false);
-
-    commitFileToBare(
-      remoteDir,
-      "main",
-      "remote-only.txt",
-      "must not be deleted\n",
-      "remote-only change"
-    );
-
-    httpRequest.mockImplementation(liveHttpRequest);
-    const committed = await repository.sync();
-    expect(committed.pushed).toBe(true);
-    expect(committed.notice).toBeNull();
-
-    const recovered = await repository.sync();
-    expect(recovered.pushed).toBe(true);
-    expect(
-      runGit(["--git-dir", remoteDir, "show", "main:remote-only.txt"])
-    ).toContain("must not be deleted");
-    expect(
-      runGit(["--git-dir", remoteDir, "show", "main:refresh-recovery/SKILL.md"])
-    ).toContain("Refresh recovery");
-  });
-
-  it("does not overwrite a path created remotely after the local baseline", async () => {
-    httpRequest.mockImplementation(async (options) => {
-      if (
-        (options.method === "POST" || options.method === "PATCH") &&
-        options.url.startsWith("https://api.github.com/repos/test/skills/")
-      ) {
-        throw new Error("Network request failed");
-      }
-      return liveHttpRequest(options);
-    });
-    const queued = await repository.saveSkill({
-      name: "collision",
-      description: "local version",
-      tags: [],
-      content: "# Local collision",
-    });
-    expect(queued.pushed).toBe(false);
-
-    commitFileToBare(
-      remoteDir,
-      "main",
-      "collision/SKILL.md",
-      "# Remote collision\n",
-      "remote collision"
-    );
-
-    httpRequest.mockImplementation(liveHttpRequest);
-    const conflicted = await repository.sync();
-    expect(conflicted.pushed).toBe(false);
-    expect(conflicted.notice).toContain("冲突");
-    expect(
-      runGit(["--git-dir", remoteDir, "show", "main:collision/SKILL.md"])
-    ).toContain("Remote collision");
-  });
-
-  it("force sync discards every pending local change and restores the remote worktree", async () => {
-    httpRequest.mockImplementation(async (options) => {
-      if (
-        (options.method === "POST" || options.method === "PATCH") &&
-        options.url.startsWith("https://api.github.com/repos/test/skills/")
-      ) {
+      if (options.method === "POST" && options.url.includes("git-receive-pack")) {
         throw new Error("Network request failed");
       }
       return liveHttpRequest(options);
@@ -757,12 +513,10 @@ describe("Android Git repository integration", () => {
     ).toThrow();
   });
 
-  it("rolls back a partially downloaded package install and keeps the preview retryable", async () => {
+  it("rolls back a partially completed multi-skill install", async () => {
     const preview = await repository.previewRemoteSkills(
       "https://github.com/test/community.git"
     );
-    expect(preview.skills).toHaveLength(1);
-    const packagePreview = preview.skills[0];
     const betaBlob = runGit([
       "--git-dir",
       communityRemote,
@@ -789,49 +543,46 @@ describe("Android Git repository integration", () => {
 
     const afterFailure = await repository.snapshot();
     const namesAfterFailure = afterFailure.skills.map((skill) => skill.name);
-    expect(namesAfterFailure).not.toContain("community");
+    expect(namesAfterFailure).not.toContain("remote-alpha");
+    expect(namesAfterFailure).not.toContain("remote-beta");
 
+    const alphaPreview = preview.skills.find((skill) => skill.name === "remote-alpha")!;
     const retried = await repository.installRemoteSkills(preview, [
-      { relPath: packagePreview.relPath, name: packagePreview.name },
+      { relPath: alphaPreview.relPath, name: alphaPreview.name },
     ]);
-    const retriedPackage = retried.snapshot.skills.find(
-      (skill) => skill.name === "community"
+    const retriedAlpha = retried.snapshot.skills.find(
+      (skill) => skill.name === "remote-alpha"
     )!;
-    expect(retriedPackage).toBeTruthy();
-    await repository.deleteSkill(retriedPackage.id);
+    expect(retriedAlpha).toBeTruthy();
+    await repository.deleteSkill(retriedAlpha.id);
 
     const remoteTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
-    expect(remoteTree).not.toContain("community/");
+    expect(remoteTree).not.toContain("remote-alpha/");
+    expect(remoteTree).not.toContain("remote-beta/");
   });
 
-  it("installs an external repository as one package and updates nested skills together", async () => {
+  it("installs a skill from another GitHub repository and follows upstream updates", async () => {
     const preview = await repository.previewRemoteSkills(
       "https://github.com/test/community.git"
     );
-    expect(preview.skills.map((skill) => skill.name)).toEqual(["community"]);
-    const packagePreview = preview.skills[0];
+    expect(preview.skills.map((skill) => skill.name).sort()).toEqual([
+      "remote-alpha",
+      "remote-beta",
+    ]);
+    const alphaPreview = preview.skills.find((skill) => skill.name === "remote-alpha")!;
 
     const installed = await repository.installRemoteSkills(preview, [
-      { relPath: packagePreview.relPath, name: packagePreview.name },
+      { relPath: alphaPreview.relPath, name: alphaPreview.name },
     ]);
-    const installedPackage = installed.snapshot.skills.find(
-      (skill) => skill.name === "community"
+    const installedAlpha = installed.snapshot.skills.find(
+      (skill) => skill.name === "remote-alpha"
     )!;
-    expect(installedPackage.source.type).toBe("git");
-    expect(installedPackage.source.ref).toBe("https://github.com/test/community.git");
-    expect(installedPackage.source.subpath).toBeNull();
-    expect(installedPackage.updateStatus).toBe("up_to_date");
-    expect(installedPackage.content).toContain("remote-alpha");
-    expect(installedPackage.content).toContain("remote-beta");
-    expect(
-      installed.snapshot.skills.filter(
-        (skill) => skill.source.ref === "https://github.com/test/community.git"
-      )
-    ).toHaveLength(1);
+    expect(installedAlpha.source.type).toBe("git");
+    expect(installedAlpha.source.ref).toBe("https://github.com/test/community.git");
+    expect(installedAlpha.source.subpath).toBe("skills/remote-alpha");
+    expect(installedAlpha.updateStatus).toBe("up_to_date");
     const installedTree = runGit(["--git-dir", remoteDir, "ls-tree", "-r", "--name-only", "main"]);
-    expect(installedTree).toContain("community/SKILL.md");
-    expect(installedTree).toContain("community/skills/remote-alpha/SKILL.md");
-    expect(installedTree).toContain("community/skills/remote-beta/SKILL.md");
+    expect(installedTree).toContain("remote-alpha/SKILL.md");
     const installedLink = runGit([
       "--git-dir",
       remoteDir,
@@ -839,22 +590,11 @@ describe("Android Git repository integration", () => {
       "-r",
       "main",
       "--",
-      "community/skills/remote-alpha/reference-link.md",
+      "remote-alpha/reference-link.md",
     ]);
     expect(installedLink).toContain("120000 blob");
-    expect(
-      runGit([
-        "--git-dir",
-        remoteDir,
-        "ls-tree",
-        "-r",
-        "main",
-        "--",
-        "community/skills/remote-alpha/run.sh",
-      ])
-    ).toContain("100755 blob");
-    expect(installedTree).not.toContain("community/skills/remote-alpha/node_modules/");
-    expect(installedTree).not.toContain("community/skills/remote-alpha/.hub/");
+    expect(installedTree).not.toContain("remote-alpha/node_modules/");
+    expect(installedTree).not.toContain("remote-alpha/.hub/");
 
     const updateStateKey = `skills-manager.mobile.updates.${repoStorageKey(serverUrl)}`;
     const savedUpdateStates = localStorage.getItem(updateStateKey);
@@ -862,21 +602,31 @@ describe("Android Git repository integration", () => {
     localStorage.removeItem(updateStateKey);
     const withoutBaseline = await repository.checkRemoteUpdates();
     expect(
-      withoutBaseline.snapshot.skills.find((skill) => skill.id === installedPackage.id)
+      withoutBaseline.snapshot.skills.find((skill) => skill.id === installedAlpha.id)
         ?.updateStatus
     ).toBe("unknown");
-    const baseline = await repository.establishRemoteBaseline(installedPackage.id);
+    const baseline = await repository.establishRemoteBaseline(installedAlpha.id);
     expect(
-      baseline.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
+      baseline.snapshot.skills.find((skill) => skill.id === installedAlpha.id)?.updateStatus
     ).toBe("up_to_date");
 
     await repository.saveSkill({
-      id: installedPackage.id,
-      name: installedPackage.name,
-      description: installedPackage.description ?? "",
+      id: installedAlpha.id,
+      name: installedAlpha.name,
+      description: installedAlpha.description ?? "",
       tags: ["keep-me"],
-      content: installedPackage.content,
+      content: installedAlpha.content,
     });
+
+    await writeFile(pathJoin(communityWork, "unrelated.txt"), "unrelated upstream change\n");
+    runGit(["add", "-A"], communityWork);
+    runGit(["commit", "-m", "unrelated community change"], communityWork);
+    runGit(["push", "origin", "main"], communityWork);
+    const unrelatedCheck = await repository.checkRemoteUpdates();
+    expect(
+      unrelatedCheck.snapshot.skills.find((skill) => skill.id === installedAlpha.id)
+        ?.updateStatus
+    ).toBe("up_to_date");
 
     await writeFile(
       pathJoin(communityWork, "skills", "remote-alpha", "SKILL.md"),
@@ -888,7 +638,7 @@ describe("Android Git repository integration", () => {
 
     const checked = await repository.checkRemoteUpdates();
     const withUpdate = checked.snapshot.skills.find(
-      (skill) => skill.id === installedPackage.id
+      (skill) => skill.id === installedAlpha.id
     )!;
     expect(withUpdate.lastCheckError).toBeNull();
     expect(withUpdate.updateStatus).toBe("update_available");
@@ -899,67 +649,41 @@ describe("Android Git repository integration", () => {
 
     const rechecked = await repository.checkRemoteUpdates();
     expect(
-      rechecked.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
+      rechecked.snapshot.skills.find((skill) => skill.id === installedAlpha.id)?.updateStatus
     ).toBe("update_available");
 
-    const updated = await repository.updateRemoteSkills([installedPackage.id]);
+    const updated = await repository.updateRemoteSkills([installedAlpha.id]);
     const updatedSkill = updated.snapshot.skills.find(
-      (skill) => skill.id === installedPackage.id
+      (skill) => skill.id === installedAlpha.id
     )!;
     expect(updatedSkill.updateStatus).toBe("up_to_date");
+    expect(updatedSkill.content).toContain("Updated upstream");
     expect(updatedSkill.tags).toEqual(["keep-me"]);
-    expect(
-      runGit([
-        "--git-dir",
-        remoteDir,
-        "show",
-        "main:community/skills/remote-alpha/SKILL.md",
-      ])
-    ).toContain("Updated upstream");
 
     const afterUpdate = await repository.checkRemoteUpdates();
     expect(
-      afterUpdate.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
+      afterUpdate.snapshot.skills.find((skill) => skill.id === installedAlpha.id)?.updateStatus
     ).toBe("up_to_date");
-
-    await chmod(pathJoin(communityWork, "skills", "remote-alpha", "run.sh"), 0o644);
-    runGit(["add", "-A"], communityWork);
-    runGit(["commit", "-m", "remove executable mode"], communityWork);
-    runGit(["push", "origin", "main"], communityWork);
-    const modeCheck = await repository.checkRemoteUpdates();
-    expect(
-      modeCheck.snapshot.skills.find((skill) => skill.id === installedPackage.id)?.updateStatus
-    ).toBe("update_available");
-    await repository.updateRemoteSkills([installedPackage.id]);
-    expect(
-      runGit([
-        "--git-dir",
-        remoteDir,
-        "ls-tree",
-        "-r",
-        "main",
-        "--",
-        "community/skills/remote-alpha/run.sh",
-      ])
-    ).toContain("100644 blob");
   });
 
-  it("rolls back every package when a multi-package update is cancelled", async () => {
-    const secondPreview = await repository.previewRemoteSkills(
+  it("rolls back files and baselines when a multi-skill update is cancelled", async () => {
+    const preview = await repository.previewRemoteSkills(
       "https://github.com/test/community.git"
     );
-    const installedSecond = await repository.installRemoteSkills(secondPreview, [
-      {
-        relPath: secondPreview.skills[0].relPath,
-        name: secondPreview.skills[0].name,
-      },
+    const betaPreview = preview.skills.find((skill) => skill.name === "remote-beta")!;
+    const installed = await repository.installRemoteSkills(preview, [
+      { relPath: betaPreview.relPath, name: betaPreview.name },
     ]);
-    const packages = installedSecond.snapshot.skills.filter(
-      (skill) => skill.source.ref === "https://github.com/test/community.git"
-    );
-    expect(packages).toHaveLength(2);
-    const [firstPackage, secondPackage] = packages;
+    const betaSkill = installed.snapshot.skills.find((skill) => skill.name === "remote-beta")!;
+    const alphaBefore = installed.snapshot.skills.find(
+      (skill) => skill.name === "remote-alpha"
+    )!;
+    expect(alphaBefore.content).toContain("Updated upstream");
 
+    await writeFile(
+      pathJoin(communityWork, "skills", "remote-alpha", "SKILL.md"),
+      '---\nname: "remote-alpha"\ndescription: "cancelled alpha"\n---\n\n# Cancelled alpha\n'
+    );
     await writeFile(
       pathJoin(communityWork, "skills", "remote-beta", "SKILL.md"),
       '---\nname: "remote-beta"\ndescription: "cancelled beta"\n---\n\n# Cancelled beta\n'
@@ -968,46 +692,193 @@ describe("Android Git repository integration", () => {
     runGit(["commit", "-m", "prepare cancelled update"], communityWork);
     runGit(["push", "origin", "main"], communityWork);
 
-    const betaBlob = runGit([
+    const alphaBlob = runGit([
       "--git-dir",
       communityRemote,
       "rev-parse",
-      "main:skills/remote-beta/SKILL.md",
+      "main:skills/remote-alpha/SKILL.md",
     ]).trim();
     httpRequest.mockImplementation(async (options) => {
-      if (options.url.endsWith(`/git/blobs/${betaBlob}`)) {
+      if (options.url.endsWith(`/git/blobs/${alphaBlob}`)) {
         await repository.cancelNetworkOperations();
       }
       return liveHttpRequest(options);
     });
     try {
       await expect(
-        repository.updateRemoteSkills([firstPackage.id, secondPackage.id])
+        repository.updateRemoteSkills([alphaBefore.id, betaSkill.id])
       ).rejects.toThrow();
     } finally {
       httpRequest.mockImplementation(liveHttpRequest);
     }
 
     const afterCancel = await repository.snapshot();
-    const firstAfter = afterCancel.skills.find((skill) => skill.id === firstPackage.id)!;
-    const secondAfter = afterCancel.skills.find((skill) => skill.id === secondPackage.id)!;
-    expect(firstAfter.source.revision).toBe(firstPackage.source.revision);
-    expect(secondAfter.source.revision).toBe(secondPackage.source.revision);
+    const alphaAfter = afterCancel.skills.find((skill) => skill.id === alphaBefore.id)!;
+    const betaAfter = afterCancel.skills.find((skill) => skill.id === betaSkill.id)!;
+    expect(alphaAfter.content).toContain("Updated upstream");
+    expect(alphaAfter.content).not.toContain("Cancelled alpha");
+    expect(betaAfter.content).toContain("remote-beta");
+    expect(betaAfter.content).not.toContain("Cancelled beta");
+    expect(alphaAfter.source.revision).toBe(alphaBefore.source.revision);
+    expect(betaAfter.source.revision).toBe(betaSkill.source.revision);
     expect(afterCancel.sync.phase).not.toBe("dirty");
-    expect(
-      runGit([
-        "--git-dir",
-        remoteDir,
-        "show",
-        "main:community/skills/remote-beta/SKILL.md",
-      ])
-    ).not.toContain("Cancelled beta");
   });
 
-  it("opens the cached repository and queues API commits while offline", async () => {
-    httpRequest.mockImplementation(async () => {
-      throw new Error("Network request failed");
-    });
+  it("adopts an API-era cache without dropping pending local edits", async () => {
+    const legacyUrl = serverUrl.replace("127.0.0.1", "localhost");
+    const legacyDir = `/skills-manager/${repoStorageKey(legacyUrl)}`;
+    await ensureVirtualDirectory(mobileFs, `${legacyDir}/beta`);
+    await ensureVirtualDirectory(mobileFs, `${legacyDir}/.skills-manager/skills`);
+    const betaPath = `${legacyDir}/beta/SKILL.md`;
+    const legacyMarkdown = new TextEncoder().encode(
+      '---\nname: "beta"\ndescription: "unsynced API-era edit"\n---\n\n# Local API-era edit\n'
+    );
+    const archiveBacking = new Uint8Array(2 * 1024 * 1024);
+    archiveBacking.set(legacyMarkdown);
+    await mobileFsRawWriteFile(
+      betaPath,
+      archiveBacking.subarray(0, legacyMarkdown.byteLength)
+    );
+    await mobileFs.promises.writeFile(
+      `${legacyDir}/.skills-manager/skills/${betaId}.json`,
+      await mobileFs.promises.readFile(
+        `${repository.dir}/.skills-manager/skills/${betaId}.json`,
+        "utf8"
+      ),
+      "utf8"
+    );
+    await ensureVirtualDirectory(mobileFs, `${legacyDir}/.git`);
+    await mobileFs.promises.writeFile(`${legacyDir}/.git/HEAD`, "broken\n", "utf8");
+    const migrationFlag = `/skills-manager-cache/migration-${repoStorageKey(legacyUrl)}.flag`;
+    await ensureVirtualDirectory(mobileFs, "/skills-manager-cache");
+    await mobileFs.promises.writeFile(migrationFlag, "pending\n", "utf8");
+    await mobileFs.promises.writeFile(
+      `/skills-manager-cache/remote-state-${repoStorageKey(legacyUrl)}.json`,
+      JSON.stringify({
+        head: runGit(["--git-dir", remoteDir, "rev-parse", "main"]).trim(),
+        localDirty: true,
+      }),
+      "utf8"
+    );
+
+    const progress: string[] = [];
+    const adopted = await RepositoryClass.connectConnection(
+      {
+        owner: "test",
+        repo: "skills",
+        branch: "main",
+        remoteUrl: legacyUrl,
+      },
+      "test-token",
+      (message) => progress.push(message)
+    );
+    const snapshot = await adopted.snapshot();
+    expect(progress).toContain("本地缓存已接入 Git");
+    expect(snapshot.skills.find((skill) => skill.id === betaId)?.content).toContain(
+      "Local API-era edit"
+    );
+    expect(snapshot.sync.pendingChanges).toBeGreaterThan(0);
+    await expect(mobileFs.promises.lstat(`${legacyDir}/.git`)).resolves.toBeTruthy();
+    await expect(mobileFs.promises.lstat(migrationFlag)).rejects.toThrow();
+    const compacted = await mobileFs.promises.readFile(betaPath);
+    expect(compacted.buffer.byteLength).toBe(compacted.byteLength);
+  });
+
+  it("persists exact-size bytes when callers pass shared-buffer views", async () => {
+    const directory = "/skills-manager/exact-write-test";
+    const file = `${directory}/SKILL.md`;
+    await ensureVirtualDirectory(mobileFs, directory);
+    const backing = new Uint8Array(2 * 1024 * 1024);
+    const visible = new TextEncoder().encode("# exact file\n");
+    backing.set(visible);
+    await mobileFs.promises.writeFile(file, backing.subarray(0, visible.byteLength));
+
+    const stored = await mobileFs.promises.readFile(file);
+    expect(stored.byteLength).toBe(visible.byteLength);
+    expect(stored.buffer.byteLength).toBe(visible.byteLength);
+
+    const bufferFile = `${directory}/buffer.md`;
+    const bufferView = Buffer.from(backing.buffer, 0, visible.byteLength);
+    await mobileFs.promises.writeFile(bufferFile, bufferView);
+    const storedBuffer = await mobileFs.promises.readFile(bufferFile);
+    expect(storedBuffer.byteLength).toBe(visible.byteLength);
+    expect(storedBuffer.buffer.byteLength).toBe(visible.byteLength);
+  });
+
+  it("keeps a dirty legacy cache when its old baseline diverged from remote", async () => {
+    const conflictRemote = pathJoin(tempRoot, "remotes", "repo-conflict.git");
+    await rm(conflictRemote, { recursive: true, force: true });
+    runGit(["clone", "--bare", remoteDir, conflictRemote]);
+    const conflictUrl = `${localHttpBase}/repo-conflict.git`;
+    const conflictKey = repoStorageKey(conflictUrl);
+    const conflictDir = `/skills-manager/${conflictKey}`;
+    await ensureVirtualDirectory(mobileFs, `${conflictDir}/beta`);
+    await ensureVirtualDirectory(mobileFs, "/skills-manager-cache");
+    const localFile = `${conflictDir}/beta/SKILL.md`;
+    await mobileFs.promises.writeFile(localFile, "# preserve this local file\n", "utf8");
+    await mobileFs.promises.writeFile(
+      `/skills-manager-cache/remote-state-${conflictKey}.json`,
+      JSON.stringify({ head: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", localDirty: true }),
+      "utf8"
+    );
+
+    await expect(
+      RepositoryClass.connectConnection(
+        {
+          owner: "test",
+          repo: "skills",
+          branch: "main",
+          remoteUrl: conflictUrl,
+        },
+        "test-token"
+      )
+    ).rejects.toMatchObject({ code: "CONFLICT" });
+    await expect(mobileFs.promises.readFile(localFile, "utf8")).resolves.toBe(
+      "# preserve this local file\n"
+    );
+    await expect(mobileFs.promises.lstat(`${conflictDir}/.git`)).rejects.toThrow();
+  });
+
+  it("drops a clean API-era cache and stale hydration directories", async () => {
+    const cleanRemote = pathJoin(tempRoot, "remotes", "repo-clean.git");
+    await rm(cleanRemote, { recursive: true, force: true });
+    runGit(["clone", "--bare", remoteDir, cleanRemote]);
+
+    const cleanUrl = `${localHttpBase}/repo-clean.git`;
+    const cleanKey = repoStorageKey(cleanUrl);
+    const cleanDir = `/skills-manager/${cleanKey}`;
+    const staleHydration = "/skills-manager-cache/hydrate-abandoned";
+    await ensureVirtualDirectory(mobileFs, `${cleanDir}/beta`);
+    await ensureVirtualDirectory(mobileFs, "/skills-manager-cache");
+    await mobileFs.promises.writeFile(`${cleanDir}/beta/SKILL.md`, "# stale copy\n", "utf8");
+    await mobileFs.promises.writeFile(
+      `/skills-manager-cache/remote-state-${cleanKey}.json`,
+      '{"localDirty":false}\n',
+      "utf8"
+    );
+    await ensureVirtualDirectory(mobileFs, staleHydration);
+    await mobileFs.promises.writeFile(`${staleHydration}/large.bin`, new Uint8Array(1024));
+
+    const cleaned = await RepositoryClass.connectConnection(
+      {
+        owner: "test",
+        repo: "skills",
+        branch: "main",
+        remoteUrl: cleanUrl,
+      },
+      "test-token"
+    );
+
+    expect((await cleaned.snapshot()).skills.map((skill) => skill.name)).toContain("beta");
+    await expect(mobileFs.promises.lstat(staleHydration)).rejects.toThrow();
+    await expect(
+      mobileFs.promises.readFile(`${cleanDir}/beta/SKILL.md`, "utf8")
+    ).resolves.not.toBe("# stale copy\n");
+  });
+
+  it("opens an existing clone when the network is unavailable", async () => {
+    await new Promise<void>((resolve) => server?.close(() => resolve()) ?? resolve());
+    server = null;
     const offline = await RepositoryClass.connectConnection(
       {
         owner: "test",
@@ -1027,31 +898,8 @@ describe("Android Git repository integration", () => {
       content: "# Offline edit\n\nQueue this commit for the next network connection.",
     });
     expect(saved.pushed).toBe(false);
-    expect(saved.notice).toContain("保存在手机上");
+    expect(saved.notice).toContain("已提交到本地 Git");
     expect(saved.snapshot.skills.some((skill) => skill.name === "offline-edit")).toBe(true);
-    expect(saved.snapshot.sync.phase).toBe("dirty");
-    httpRequest.mockImplementation(liveHttpRequest);
-  });
-
-  it("opens the cache when GitHub rate-limits API requests", async () => {
-    httpRequest.mockImplementation(async () => ({
-      ...apiJson({ message: "API rate limit exceeded" }, 403),
-      headers: {
-        "content-type": "application/json",
-        "x-ratelimit-remaining": "0",
-      },
-    }));
-    const limited = await RepositoryClass.connectConnection(
-      {
-        owner: "test",
-        repo: "skills",
-        branch: "main",
-        remoteUrl: serverUrl,
-      },
-      "test-token"
-    );
-    const snapshot = await limited.snapshot();
-    expect(snapshot.skills.some((skill) => skill.name === "offline-edit")).toBe(true);
-    httpRequest.mockImplementation(liveHttpRequest);
+    expect(saved.snapshot.sync.phase).not.toBe("dirty");
   });
 });

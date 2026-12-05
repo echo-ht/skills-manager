@@ -99,7 +99,7 @@ export function MobileApp() {
   const [bootError, setBootError] = useState<string | null>(null);
   const [initialRemote, setInitialRemote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [busyMessage, setBusyMessage] = useState("正在通过 GitHub API 提交…");
+  const [busyMessage, setBusyMessage] = useState("正在提交到本地 Git…");
   const [syncing, setSyncing] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [route, setRoute] = useState<Route>({ kind: "tab", tab: "home" });
@@ -144,7 +144,7 @@ export function MobileApp() {
     nextRepo: MobileRepository,
     options: { persist: boolean; token?: string }
   ) => {
-    setBootMessage(options.persist ? "正在连接 GitHub 仓库…" : "正在加载仓库缓存…");
+    setBootMessage(options.persist ? "正在连接本地仓库…" : "正在克隆到手机本地…");
     const initial = await nextRepo.snapshot();
     setRepo(nextRepo);
     setSnapshot(initial);
@@ -393,7 +393,7 @@ export function MobileApp() {
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
-      setBusyMessage("正在通过 GitHub API 提交…");
+      setBusyMessage("正在提交到本地 Git…");
       setBusy(null);
       endOperation();
     }
@@ -472,7 +472,7 @@ export function MobileApp() {
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
-      setBusyMessage("正在通过 GitHub API 提交…");
+      setBusyMessage("正在提交到本地 Git…");
       setBusy(null);
       endOperation();
     }
@@ -494,7 +494,7 @@ export function MobileApp() {
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
-      setBusyMessage("正在通过 GitHub API 提交…");
+      setBusyMessage("正在提交到本地 Git…");
       setBusy(null);
       endOperation();
     }
@@ -517,7 +517,7 @@ export function MobileApp() {
     } finally {
       cancelOperationRef.current = null;
       busyRef.current = null;
-      setBusyMessage("正在通过 GitHub API 提交…");
+      setBusyMessage("正在提交到本地 Git…");
       setBusy(null);
       endOperation();
     }
@@ -586,7 +586,7 @@ export function MobileApp() {
       setSnapshot(null);
       setBooting(false);
       setInitialRemote(remoteUrl);
-      showNotice("已断开远程仓库。本地仓库缓存仍保留在应用私有存储中。", "success");
+      showNotice("已断开远程仓库。本地 Git 副本仍保留在应用私有存储中。", "success");
     } finally {
       busyRef.current = null;
       setBusy(null);
@@ -885,7 +885,7 @@ export function MobileApp() {
       <MobileConfirmDialog
         open={sheet?.kind === "disconnect"}
         title="断开当前仓库？"
-        message="会从设备安全存储中删除 token，并停止自动同步。应用私有存储中的仓库缓存会保留。"
+        message="会从设备安全存储中删除 token，并停止自动同步。应用私有存储中的本地 Git 副本会保留。"
         confirmLabel="断开连接"
         busy={busy === "disconnect"}
         onClose={() => setSheet(null)}

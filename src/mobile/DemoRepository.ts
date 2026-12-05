@@ -299,9 +299,14 @@ export class DemoRepository implements MobileRepository {
       tempDir: "/demo/remote-preview",
       skills: [
         {
-          relPath: ".",
-          name: "community-skills",
-          description: "作为一个技能包安装，内部子 Skills 由总入口统一管理",
+          relPath: "skills/remote-review",
+          name: "remote-review",
+          description: "从 GitHub 仓库预览到的 Skill",
+        },
+        {
+          relPath: "skills/release-notes",
+          name: "release-notes",
+          description: "生成结构化发布说明",
         },
       ],
     };

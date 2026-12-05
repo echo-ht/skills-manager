@@ -86,7 +86,7 @@ export function RemoteInstaller({
     <MobileSheet
       open={open}
       title="从 GitHub 安装"
-      description="一个仓库或指定目录会作为一个总 Skill 包安装，内部子 Skills 由总入口统一管理。"
+      description="读取公开仓库或你有权限访问的私有仓库，选择需要的 Skill 安装到当前管理的仓库。"
       fullScreen
       closeDisabled={loading || busy}
       onClose={() => void close()}
