@@ -157,7 +157,7 @@ async function seedRemote() {
           schema_version: 1,
           scenario_id: presetId,
           skill_id: id,
-          sort_order: index,
+          sort_order: index * 10,
           tools: {},
         },
         null,
@@ -415,6 +415,21 @@ describe("Android Git repository integration", () => {
 
     const reordered = await repository.reorderPresetSkill(presetId, betaId, -1);
     expect(reordered.snapshot.presets[0].skillIds).toEqual([betaId, alphaId, gamma.id]);
+    for (const [id, sortOrder] of [
+      [betaId, 0],
+      [alphaId, 1],
+      [gamma.id, 2],
+    ] as const) {
+      const membership = JSON.parse(
+        runGit([
+          "--git-dir",
+          remoteDir,
+          "show",
+          `main:.skills-manager/scenario-skills/${presetId}/${id}.json`,
+        ])
+      );
+      expect(membership.sort_order).toBe(sortOrder);
+    }
 
     const deleted = await repository.deleteSkill(alphaId);
     expect(deleted.snapshot.skills.some((skill) => skill.id === alphaId)).toBe(false);

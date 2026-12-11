@@ -912,10 +912,10 @@ export class AndroidGitRepository {
 
   private async loadPresets(skills: MobileSkill[]): Promise<MobilePreset[]> {
     const presets = await readJsonDirectory<PresetMetaFile>(join(this.dir, META, "scenarios"));
-    const skillNames = new Map(skills.map((skill) => [skill.id, skill.name]));
+    const skillIds = new Set(skills.map((skill) => skill.id));
     const membershipOrders = new Map<string, Map<string, number>>();
     for (const membership of await this.loadMemberships()) {
-      if (!skillNames.has(membership.skillId)) continue;
+      if (!skillIds.has(membership.skillId)) continue;
       const presetOrders = membershipOrders.get(membership.scenarioId) ?? new Map<string, number>();
       const existingOrder = presetOrders.get(membership.skillId);
       if (existingOrder === undefined || membership.sortOrder < existingOrder) {
@@ -930,9 +930,7 @@ export class AndroidGitRepository {
           const skillIds = [...(membershipOrders.get(id) ?? [])]
             .sort(
               ([aId, aOrder], [bId, bOrder]) =>
-                aOrder - bOrder ||
-                skillNames.get(aId)!.localeCompare(skillNames.get(bId)!, "zh-CN") ||
-                aId.localeCompare(bId)
+                aOrder - bOrder || aId.localeCompare(bId)
             )
             .map(([skillId]) => skillId);
           return [{
@@ -2146,7 +2144,10 @@ export class AndroidGitRepository {
     for (const entry of await pfs.readdir(dir)) {
       if (entry.endsWith(".json") && !expected.has(entry)) await pfs.unlink(join(dir, entry));
     }
-    const ordered = [...memberships].sort((a, b) => a.sortOrder - b.sortOrder);
+    const ordered = [...memberships].sort(
+      (a, b) =>
+        a.sortOrder - b.sortOrder || a.skillId.localeCompare(b.skillId)
+    );
     for (let index = 0; index < ordered.length; index++) {
       const member = ordered[index];
       await writeText(
@@ -2260,7 +2261,10 @@ export class AndroidGitRepository {
     return this.mutate(async () => {
       const memberships = (await this.loadMemberships())
         .filter((member) => member.scenarioId === presetId)
-        .sort((a, b) => a.sortOrder - b.sortOrder);
+        .sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder || a.skillId.localeCompare(b.skillId)
+        );
       const index = memberships.findIndex((member) => member.skillId === skillId);
       const destination = index + direction;
       if (index < 0 || destination < 0 || destination >= memberships.length) return;
