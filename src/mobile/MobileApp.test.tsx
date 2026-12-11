@@ -77,6 +77,33 @@ describe("Android preview navigation", () => {
     );
   });
 
+  it("puts enabled preset assignments before disabled ones", async () => {
+    await renderApp();
+    const skillsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
+      (button) => button.textContent?.includes("Skills")
+    )!;
+    await act(async () => skillsTab.click());
+    const skillRow = [...container.querySelectorAll<HTMLButtonElement>(".mobile-skill-row")].find(
+      (button) => button.textContent?.includes("playwright-verification")
+    )!;
+    await act(async () => skillRow.click());
+
+    const presetSection = [...container.querySelectorAll<HTMLElement>(".mobile-section")].find(
+      (section) => section.querySelector("h2")?.textContent === "所属 Preset"
+    )!;
+    const assignments = [...presetSection.querySelectorAll<HTMLElement>(".mobile-choice-row")];
+    expect(assignments.map((row) => row.querySelector(".mobile-row-title")?.textContent)).toEqual([
+      "前端交付",
+      "发布检查",
+      "写作与审校",
+    ]);
+    expect(assignments.map((row) => row.querySelector<HTMLInputElement>("input")?.checked)).toEqual([
+      true,
+      true,
+      false,
+    ]);
+  });
+
   it("opens preset management without exposing an Apply-to-Agent action", async () => {
     await renderApp();
     const presetsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(

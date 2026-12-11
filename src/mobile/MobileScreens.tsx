@@ -576,6 +576,14 @@ export function SkillDetail({
   onTogglePreset,
 }: SkillDetailProps) {
   const remoteRepository = githubRepositoryForSkill(skill);
+  const orderedPresets = useMemo(
+    () =>
+      [...presets].sort(
+        (a, b) =>
+          Number(!skill.presetIds.includes(a.id)) - Number(!skill.presetIds.includes(b.id))
+      ),
+    [presets, skill.presetIds]
+  );
   return (
     <div className="mobile-screen">
       <AppBar
@@ -702,7 +710,7 @@ export function SkillDetail({
           </div>
           {presets.length ? (
             <div className="mobile-choice-list">
-              {presets.map((preset) => {
+              {orderedPresets.map((preset) => {
                 const Icon = getPresetIconOption(preset).icon;
                 const checked = preset.id ? skill.presetIds.includes(preset.id) : false;
                 return (
