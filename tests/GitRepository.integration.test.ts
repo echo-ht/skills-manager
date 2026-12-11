@@ -415,6 +415,8 @@ describe("Android Git repository integration", () => {
 
     const reordered = await repository.reorderPresetSkill(presetId, betaId, -1);
     expect(reordered.snapshot.presets[0].skillIds).toEqual([betaId, alphaId, gamma.id]);
+    const readded = await repository.setPresetSkill(presetId, betaId, true);
+    expect(readded.snapshot.presets[0].skillIds).toEqual([betaId, alphaId, gamma.id]);
     for (const [id, sortOrder] of [
       [betaId, 0],
       [alphaId, 1],

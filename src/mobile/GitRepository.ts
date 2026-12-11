@@ -2206,15 +2206,20 @@ export class AndroidGitRepository {
           (a, b) =>
             a.sortOrder - b.sortOrder || a.skillId.localeCompare(b.skillId)
         );
-      const next = current.filter((member) => member.skillId !== skillId);
-      if (included) {
-        next.push({
-          scenarioId: presetId,
-          skillId,
-          sortOrder: next.length,
-          tools: current.find((member) => member.skillId === skillId)?.tools ?? {},
-        });
-      }
+      const existing = current.find((member) => member.skillId === skillId);
+      const next = included
+        ? existing
+          ? current
+          : [
+              ...current,
+              {
+                scenarioId: presetId,
+                skillId,
+                sortOrder: current.length,
+                tools: {},
+              },
+            ]
+        : current.filter((member) => member.skillId !== skillId);
       const reordered = next.map((membership, sortOrder) => ({
         ...membership,
         sortOrder,
