@@ -853,14 +853,24 @@ export function PresetDetail({
   const option = getPresetIconOption(preset);
   const Icon = option.icon;
   const index = snapshot.presets.findIndex((item) => item.id === preset.id);
-  const members = preset.skillIds
-    .map((id) => snapshot.skills.find((skill) => skill.id === id))
-    .filter((skill): skill is MobileSkill => Boolean(skill));
-  const orderedSkills = useMemo(() => {
+  const { members, orderedSkills } = useMemo(() => {
+    const skillsById = new Map(snapshot.skills.map((skill) => [skill.id, skill]));
     const includedIds = new Set(preset.skillIds);
-    return [...snapshot.skills].sort(
-      (a, b) => Number(!includedIds.has(a.id)) - Number(!includedIds.has(b.id))
-    );
+    const members: MobileSkill[] = [];
+    const seen = new Set<string>();
+    for (const id of preset.skillIds) {
+      const skill = skillsById.get(id);
+      if (!skill || seen.has(id)) continue;
+      seen.add(id);
+      members.push(skill);
+    }
+    return {
+      members,
+      orderedSkills: [
+        ...members,
+        ...snapshot.skills.filter((skill) => !includedIds.has(skill.id)),
+      ],
+    };
   }, [preset.skillIds, snapshot.skills]);
 
   return (
@@ -913,7 +923,7 @@ export function PresetDetail({
           <div className="mobile-choice-list">
             {orderedSkills.map((skill) => {
               const included = preset.skillIds.includes(skill.id);
-              const memberIndex = preset.skillIds.indexOf(skill.id);
+              const memberIndex = members.findIndex((member) => member.id === skill.id);
               return (
                 <div className="mobile-assignment-row" key={skill.id}>
                   <label className="mobile-choice-row mobile-assignment-main">

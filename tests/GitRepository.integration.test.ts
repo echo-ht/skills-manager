@@ -413,6 +413,9 @@ describe("Android Git repository integration", () => {
     const assigned = await repository.setPresetSkill(presetId, gamma.id, true);
     expect(assigned.snapshot.presets[0].skillIds).toContain(gamma.id);
 
+    const reordered = await repository.reorderPresetSkill(presetId, betaId, -1);
+    expect(reordered.snapshot.presets[0].skillIds).toEqual([betaId, alphaId, gamma.id]);
+
     const deleted = await repository.deleteSkill(alphaId);
     expect(deleted.snapshot.skills.some((skill) => skill.id === alphaId)).toBe(false);
     expect(deleted.snapshot.skills.some((skill) => skill.id === betaId)).toBe(true);

@@ -912,17 +912,36 @@ export class AndroidGitRepository {
 
   private async loadPresets(skills: MobileSkill[]): Promise<MobilePreset[]> {
     const presets = await readJsonDirectory<PresetMetaFile>(join(this.dir, META, "scenarios"));
+    const skillNames = new Map(skills.map((skill) => [skill.id, skill.name]));
+    const membershipOrders = new Map<string, Map<string, number>>();
+    for (const membership of await this.loadMemberships()) {
+      if (!skillNames.has(membership.skillId)) continue;
+      const presetOrders = membershipOrders.get(membership.scenarioId) ?? new Map<string, number>();
+      const existingOrder = presetOrders.get(membership.skillId);
+      if (existingOrder === undefined || membership.sortOrder < existingOrder) {
+        presetOrders.set(membership.skillId, membership.sortOrder);
+      }
+      membershipOrders.set(membership.scenarioId, presetOrders);
+    }
     return presets
       .flatMap((preset) => {
         try {
           const id = safeId(preset.scenario_id, "Preset ID");
+          const skillIds = [...(membershipOrders.get(id) ?? [])]
+            .sort(
+              ([aId, aOrder], [bId, bOrder]) =>
+                aOrder - bOrder ||
+                skillNames.get(aId)!.localeCompare(skillNames.get(bId)!, "zh-CN") ||
+                aId.localeCompare(bId)
+            )
+            .map(([skillId]) => skillId);
           return [{
             id,
             name: preset.name,
             description: preset.description,
             icon: preset.icon,
             sortOrder: preset.sort_order ?? 0,
-            skillIds: skills.filter((skill) => skill.presetIds.includes(id)).map((skill) => skill.id),
+            skillIds,
           }];
         } catch {
           return [];
@@ -2180,7 +2199,12 @@ export class AndroidGitRepository {
     safeId(skillId, "Skill ID");
     return this.mutate(async () => {
       const memberships = await this.loadMemberships();
-      const current = memberships.filter((member) => member.scenarioId === presetId);
+      const current = memberships
+        .filter((member) => member.scenarioId === presetId)
+        .sort(
+          (a, b) =>
+            a.sortOrder - b.sortOrder || a.skillId.localeCompare(b.skillId)
+        );
       const next = current.filter((member) => member.skillId !== skillId);
       if (included) {
         next.push({
@@ -2190,7 +2214,11 @@ export class AndroidGitRepository {
           tools: current.find((member) => member.skillId === skillId)?.tools ?? {},
         });
       }
-      await this.rewriteMembershipOrders(presetId, next);
+      const reordered = next.map((membership, sortOrder) => ({
+        ...membership,
+        sortOrder,
+      }));
+      await this.rewriteMembershipOrders(presetId, reordered);
     }, included
       ? `mobile: add skill ${skillId} to preset ${presetId}`
       : `mobile: remove skill ${skillId} from preset ${presetId}`);
@@ -2237,7 +2265,11 @@ export class AndroidGitRepository {
       const destination = index + direction;
       if (index < 0 || destination < 0 || destination >= memberships.length) return;
       [memberships[index], memberships[destination]] = [memberships[destination], memberships[index]];
-      await this.rewriteMembershipOrders(presetId, memberships);
+      const reordered = memberships.map((membership, sortOrder) => ({
+        ...membership,
+        sortOrder,
+      }));
+      await this.rewriteMembershipOrders(presetId, reordered);
     }, `mobile: reorder skill ${skillId} in preset ${presetId}`);
   }
 }

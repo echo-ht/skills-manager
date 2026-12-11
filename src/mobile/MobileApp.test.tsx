@@ -94,10 +94,81 @@ describe("Android preview navigation", () => {
     const assignments = [...assignmentSection.querySelectorAll<HTMLElement>(".mobile-assignment-row")];
     expect(
       assignments.slice(0, 2).map((row) => row.querySelector(".mobile-row-title")?.textContent)
-    ).toEqual(["playwright-verification", "release-check"]);
+    ).toEqual(["release-check", "playwright-verification"]);
     expect(
       assignments.map((row) => row.querySelector<HTMLInputElement>("input")?.checked)
     ).toEqual([true, true, false, false, false, false, false]);
+  });
+
+  it("moves skills between preset assignment groups when toggled", async () => {
+    await renderApp();
+    const presetsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
+      (button) => button.textContent?.includes("Presets")
+    )!;
+    await act(async () => presetsTab.click());
+    const presetRow = [...container.querySelectorAll<HTMLButtonElement>(".mobile-preset-row")].find(
+      (button) => button.textContent?.includes("发布检查")
+    )!;
+    await act(async () => presetRow.click());
+
+    const findAssignments = () => {
+      const section = [...container.querySelectorAll<HTMLElement>(".mobile-section")].find(
+        (candidate) => candidate.querySelector("h2")?.textContent === "分配 Skills"
+      )!;
+      return [...section.querySelectorAll<HTMLElement>(".mobile-assignment-row")];
+    };
+    const frontendRow = findAssignments().find(
+      (row) => row.querySelector(".mobile-row-title")?.textContent === "frontend-design-review"
+    )!;
+    await act(async () => {
+      frontendRow.querySelector<HTMLInputElement>("input")!.click();
+      await Promise.resolve();
+    });
+
+    expect(
+      findAssignments().slice(0, 3).map((row) => row.querySelector(".mobile-row-title")?.textContent)
+    ).toEqual(["release-check", "playwright-verification", "frontend-design-review"]);
+
+    const releaseRow = findAssignments().find(
+      (row) => row.querySelector(".mobile-row-title")?.textContent === "release-check"
+    )!;
+    await act(async () => {
+      releaseRow.querySelector<HTMLInputElement>("input")!.click();
+      await Promise.resolve();
+    });
+
+    const afterRemoval = findAssignments();
+    expect(
+      afterRemoval.slice(0, 2).map((row) => row.querySelector(".mobile-row-title")?.textContent)
+    ).toEqual(["playwright-verification", "frontend-design-review"]);
+    expect(
+      afterRemoval.map((row) => row.querySelector<HTMLInputElement>("input")?.checked)
+    ).toEqual([true, true, false, false, false, false, false]);
+  });
+
+  it("reorders assigned skills within their group", async () => {
+    await renderApp();
+    const presetsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
+      (button) => button.textContent?.includes("Presets")
+    )!;
+    await act(async () => presetsTab.click());
+    const presetRow = [...container.querySelectorAll<HTMLButtonElement>(".mobile-preset-row")].find(
+      (button) => button.textContent?.includes("发布检查")
+    )!;
+    await act(async () => presetRow.click());
+
+    const moveUp = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="向前移动 playwright-verification"]'
+    )!;
+    await act(async () => {
+      moveUp.click();
+      await Promise.resolve();
+    });
+
+    const assignments = [...container.querySelectorAll<HTMLElement>(".mobile-assignment-row")];
+    expect(
+      assignments.slice(0, 2).map((row) => row.querySelector(".mobile-row-title")?.textContent)
+    ).toEqual(["playwright-verification", "release-check"]);
   });
 
   it("opens preset management without exposing an Apply-to-Agent action", async () => {
