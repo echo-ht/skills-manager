@@ -576,14 +576,6 @@ export function SkillDetail({
   onTogglePreset,
 }: SkillDetailProps) {
   const remoteRepository = githubRepositoryForSkill(skill);
-  const orderedPresets = useMemo(
-    () =>
-      [...presets].sort(
-        (a, b) =>
-          Number(!skill.presetIds.includes(a.id)) - Number(!skill.presetIds.includes(b.id))
-      ),
-    [presets, skill.presetIds]
-  );
   return (
     <div className="mobile-screen">
       <AppBar
@@ -710,7 +702,7 @@ export function SkillDetail({
           </div>
           {presets.length ? (
             <div className="mobile-choice-list">
-              {orderedPresets.map((preset) => {
+              {presets.map((preset) => {
                 const Icon = getPresetIconOption(preset).icon;
                 const checked = preset.id ? skill.presetIds.includes(preset.id) : false;
                 return (
@@ -864,6 +856,12 @@ export function PresetDetail({
   const members = preset.skillIds
     .map((id) => snapshot.skills.find((skill) => skill.id === id))
     .filter((skill): skill is MobileSkill => Boolean(skill));
+  const orderedSkills = useMemo(() => {
+    const includedIds = new Set(preset.skillIds);
+    return [...snapshot.skills].sort(
+      (a, b) => Number(!includedIds.has(a.id)) - Number(!includedIds.has(b.id))
+    );
+  }, [preset.skillIds, snapshot.skills]);
 
   return (
     <div className="mobile-screen">
@@ -913,7 +911,7 @@ export function PresetDetail({
             <span>{members.length}/{snapshot.skills.length}</span>
           </div>
           <div className="mobile-choice-list">
-            {snapshot.skills.map((skill) => {
+            {orderedSkills.map((skill) => {
               const included = preset.skillIds.includes(skill.id);
               const memberIndex = preset.skillIds.indexOf(skill.id);
               return (

@@ -77,31 +77,27 @@ describe("Android preview navigation", () => {
     );
   });
 
-  it("puts enabled preset assignments before disabled ones", async () => {
+  it("puts assigned skills before unassigned skills in a preset", async () => {
     await renderApp();
-    const skillsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
-      (button) => button.textContent?.includes("Skills")
+    const presetsTab = [...container.querySelectorAll<HTMLButtonElement>("nav button")].find(
+      (button) => button.textContent?.includes("Presets")
     )!;
-    await act(async () => skillsTab.click());
-    const skillRow = [...container.querySelectorAll<HTMLButtonElement>(".mobile-skill-row")].find(
-      (button) => button.textContent?.includes("playwright-verification")
+    await act(async () => presetsTab.click());
+    const presetRow = [...container.querySelectorAll<HTMLButtonElement>(".mobile-preset-row")].find(
+      (button) => button.textContent?.includes("发布检查")
     )!;
-    await act(async () => skillRow.click());
+    await act(async () => presetRow.click());
 
-    const presetSection = [...container.querySelectorAll<HTMLElement>(".mobile-section")].find(
-      (section) => section.querySelector("h2")?.textContent === "所属 Preset"
+    const assignmentSection = [...container.querySelectorAll<HTMLElement>(".mobile-section")].find(
+      (section) => section.querySelector("h2")?.textContent === "分配 Skills"
     )!;
-    const assignments = [...presetSection.querySelectorAll<HTMLElement>(".mobile-choice-row")];
-    expect(assignments.map((row) => row.querySelector(".mobile-row-title")?.textContent)).toEqual([
-      "前端交付",
-      "发布检查",
-      "写作与审校",
-    ]);
-    expect(assignments.map((row) => row.querySelector<HTMLInputElement>("input")?.checked)).toEqual([
-      true,
-      true,
-      false,
-    ]);
+    const assignments = [...assignmentSection.querySelectorAll<HTMLElement>(".mobile-assignment-row")];
+    expect(
+      assignments.slice(0, 2).map((row) => row.querySelector(".mobile-row-title")?.textContent)
+    ).toEqual(["playwright-verification", "release-check"]);
+    expect(
+      assignments.map((row) => row.querySelector<HTMLInputElement>("input")?.checked)
+    ).toEqual([true, true, false, false, false, false, false]);
   });
 
   it("opens preset management without exposing an Apply-to-Agent action", async () => {
